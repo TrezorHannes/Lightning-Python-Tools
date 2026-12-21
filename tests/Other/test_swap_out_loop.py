@@ -1725,6 +1725,7 @@ def test_evaluate_single_candidate_iterative_halving_step_down():
             skip_prepay_probe=False,
             max_routing_fee_ppm=4500,
             probe_steps=2,
+            probe_refine_steps=0,
         )
         assert res is not None
         assert probe_calls == [(18_000_000, 15), (9_000_000, 10), (4_500_000, 8)]
@@ -1793,6 +1794,7 @@ def test_evaluate_single_candidate_halves_when_queryroutes_fails_at_full_amount(
             probe_timeout=15,
             skip_prepay_probe=False,
             probe_steps=2,
+            probe_refine_steps=0,
         )
         assert res is not None
         assert res["proposed_amt"] == 9_000_000
@@ -2233,6 +2235,7 @@ def test_main_interactive_tty_overwrite_when_insufficient_liquidity():
          patch.object(swap_out_loop, "interactive_menu_select", return_value=channels), \
          patch("sys.stdin.isatty", return_value=True), \
          patch("builtins.input", return_value=""), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(True, 120, 2, None)), \
          patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "ok", "dry_run": False}) as mock_exec, \
          patch.object(swap_out_loop, "monitor_loop"):
         swap_out_loop.main()
@@ -2302,6 +2305,7 @@ def test_main_interactive_tty_tight_headroom_choice_overwrite_or_keep():
          patch.object(swap_out_loop, "interactive_menu_select", return_value=channels), \
          patch("sys.stdin.isatty", return_value=True), \
          patch("builtins.input", return_value="1"), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(True, 120, 2, None)), \
          patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "ok", "dry_run": False}) as mock_exec, \
          patch.object(swap_out_loop, "monitor_loop"):
         swap_out_loop.main()
@@ -2318,6 +2322,7 @@ def test_main_interactive_tty_tight_headroom_choice_overwrite_or_keep():
          patch.object(swap_out_loop, "interactive_menu_select", return_value=channels), \
          patch("sys.stdin.isatty", return_value=True), \
          patch("builtins.input", return_value="2"), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(True, 120, 2, None)), \
          patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "ok", "dry_run": False}) as mock_exec, \
          patch.object(swap_out_loop, "monitor_loop"):
         swap_out_loop.main()
@@ -2360,6 +2365,7 @@ def test_main_interactive_overwrite_still_enforces_fee_cap_warning():
          patch.object(swap_out_loop, "interactive_menu_select", return_value=channels), \
          patch("sys.stdin.isatty", return_value=True), \
          patch("builtins.input", side_effect=["y", "n"]) as mock_in, \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(True, 120, 2, None)), \
          patch.object(swap_out_loop, "execute_loop_out") as mock_exec:
         with pytest.raises(SystemExit) as exc_info:
             swap_out_loop.main()
@@ -2660,3 +2666,713 @@ def test_interactive_menu_select_tty_displays_sliver_note_in_safe_max_footer(cap
     out = capsys.readouterr().out
     assert f"Safe Max: {expected_safe_max:,} sats" in out
     assert "<12.5%" in out
+
+
+def test_compute_refine_min_bracket_and_bisection_midpoint():
+    """Verify proportional min-bracket floor and strict bisection midpoint bounds."""
+    assert swap_out_loop.compute_refine_min_bracket(10_000_000) == 500_000
+    assert swap_out_loop.compute_refine_min_bracket(2_800_000) == 250_000  # floored at MIN_LOOP_OUT_SATS
+    assert swap_out_loop.compute_refine_min_bracket(18_000_000) == 900_000
+
+    # Normal midpoint
+    assert swap_out_loop.compute_bisection_midpoint(2_500_000, 5_000_000, 500_000) == 3_750_000
+    # Narrow bracket (< min_bracket_sats) stops early
+    assert swap_out_loop.compute_bisection_midpoint(3_000_000, 3_400_000, 500_000) is None
+    # Invalid / degenerate brackets never loop
+    assert swap_out_loop.compute_bisection_midpoint(5_000_000, 5_000_000, 1) is None
+    assert swap_out_loop.compute_bisection_midpoint(5_000_000, 4_000_000, 1) is None
+    assert swap_out_loop.compute_bisection_midpoint(100, 101, 1) is None
+
+
+def test_evaluate_single_candidate_bisection_refinement_up_and_down():
+    """After step-down (10M -> 5M fail -> 2.5M pass), 3 bisection steps converge accurately on true liquidity."""
+    base_candidate = {
+        "chan_id": "111222333",
+        "proposed_amt": 10_000_000,
+        "drainable_surplus": 10_000_000,
+        "alias": "Refined-Peer",
+        "local_fee_rate": 10,
+        "local_ratio": 85.0,
+        "remote_pubkey": "03refined",
+    }
+
+    # Case A: True liquidity = 4,500,000 -> step-down hits 2.5M, then bisection probes 3.75M (↑), 4.375M (↑), 4.6875M (↓)
+    probed_a = []
+
+    def fake_probe_a(**kwargs):
+        amt = kwargs["amt"]
+        probed_a.append((amt, kwargs["timeout"]))
+        if amt <= 4_500_000:
+            return True, round(amt * 0.003), 3, None
+        return False, 0, 0, "FAILURE_REASON_TIMEOUT"
+
+    with patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 4400, "estimated_onchain_fee": 153, "prepay_amt": 30_000}) as mock_q, \
+         patch.object(swap_out_loop, "query_route_to_loop", return_value=(True, 1000, 3)), \
+         patch.object(swap_out_loop, "send_prepay_probe", side_effect=fake_probe_a):
+        res_a = swap_out_loop.evaluate_single_candidate(
+            c=dict(base_candidate),
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            max_routing_fee_ppm=4000,
+            probe_steps=2,
+            probe_refine_steps=3,
+        )
+        assert res_a is not None
+        assert [amt for amt, _ in probed_a] == [10_000_000, 5_000_000, 2_500_000, 3_750_000, 4_375_000, 4_687_500]
+        # Timeouts stay decayed during refinement (15 -> 10 -> 8 -> 6 -> 5 -> 5)
+        assert [t for _, t in probed_a] == [15, 10, 8, 6, 5, 5]
+        assert res_a["proposed_amt"] == 4_375_000
+        assert res_a["verified_amt"] == 4_375_000
+        assert res_a["drainable_surplus"] == 4_375_000
+        assert res_a["probe_step_down"] is True
+        assert res_a["probe_refined"] is True
+        assert res_a["probe_refine_bracket"] == (4_375_000, 4_687_500)
+        mock_q.assert_called_once_with(["litloop"], 4_375_000, conf_target=6, dry_run=False)
+
+    # Case B: True liquidity = 3,200,000 -> 3.75M (↓), 3.125M (↑), 3.4375M (↓) => 3,125,000
+    probed_b = []
+
+    def fake_probe_b(**kwargs):
+        amt = kwargs["amt"]
+        probed_b.append(amt)
+        if amt <= 3_200_000:
+            return True, round(amt * 0.003), 3, None
+        return False, 0, 0, "FAILURE_REASON_NO_ROUTE"
+
+    with patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 3150, "estimated_onchain_fee": 153, "prepay_amt": 30_000}), \
+         patch.object(swap_out_loop, "query_route_to_loop", return_value=(True, 1000, 3)), \
+         patch.object(swap_out_loop, "send_prepay_probe", side_effect=fake_probe_b):
+        res_b = swap_out_loop.evaluate_single_candidate(
+            c=dict(base_candidate),
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            max_routing_fee_ppm=4000,
+            probe_steps=2,
+            probe_refine_steps=3,
+        )
+        assert res_b is not None
+        assert probed_b == [10_000_000, 5_000_000, 2_500_000, 3_750_000, 3_125_000, 3_437_500]
+        assert res_b["proposed_amt"] == 3_125_000
+        assert res_b["drainable_surplus"] == 3_125_000
+        assert res_b["probe_step_down"] is True
+        assert res_b["probe_refined"] is True
+
+
+def test_evaluate_single_candidate_bisection_skips_when_full_amt_passes_and_early_stops_narrow_bracket():
+    """No refinement when step 0 passes; early-stops when bracket shrinks below min_bracket_sats."""
+    # Step 0 passes -> 0 refinement probes
+    full_cand = {
+        "chan_id": "222",
+        "proposed_amt": 10_000_000,
+        "drainable_surplus": 10_000_000,
+        "alias": "Full-Pass",
+        "local_fee_rate": 5,
+        "local_ratio": 90.0,
+        "remote_pubkey": "03full",
+    }
+    with patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 10000, "estimated_onchain_fee": 153, "prepay_amt": 30_000}), \
+         patch.object(swap_out_loop, "query_route_to_loop", return_value=(True, 1000, 2)), \
+         patch.object(swap_out_loop, "send_prepay_probe", return_value=(True, 30_000, 2, None)) as mock_probe:
+        res = swap_out_loop.evaluate_single_candidate(
+            c=full_cand,
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            probe_steps=2,
+            probe_refine_steps=3,
+        )
+        assert res is not None
+        assert mock_probe.call_count == 1
+        assert res["probe_step_down"] is False
+        assert res["probe_refined"] is False
+
+    # Small channel: 600k (fail) -> 300k (pass). Bracket width = 300k >= 250k -> step 1 probes 450k (pass) -> width = 150k < 250k -> early stop!
+    small_cand = {
+        "chan_id": "333",
+        "proposed_amt": 600_000,
+        "drainable_surplus": 600_000,
+        "alias": "Small-Peer",
+        "local_fee_rate": 5,
+        "local_ratio": 80.0,
+        "remote_pubkey": "03small",
+    }
+    small_probed = []
+
+    def fake_small_probe(**kwargs):
+        amt = kwargs["amt"]
+        small_probed.append(amt)
+        if amt <= 500_000:
+            return True, round(amt * 0.002), 2, None
+        return False, 0, 0, "FAILURE_REASON_NO_ROUTE"
+
+    with patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 450, "estimated_onchain_fee": 153, "prepay_amt": 30_000}), \
+         patch.object(swap_out_loop, "query_route_to_loop", return_value=(True, 500, 2)), \
+         patch.object(swap_out_loop, "send_prepay_probe", side_effect=fake_small_probe):
+        res_s = swap_out_loop.evaluate_single_candidate(
+            c=small_cand,
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            probe_steps=2,
+            probe_refine_steps=3,
+        )
+        assert res_s is not None
+        assert small_probed == [600_000, 300_000, 450_000]
+        assert res_s["proposed_amt"] == 450_000
+        assert res_s["probe_refined"] is True
+
+
+def test_evaluate_single_candidate_bisection_preserves_fee_cap():
+    """If lo succeeded within max_routing_fee_ppm, over-cap mid is treated as upper bound hi=mid."""
+    cand = {
+        "chan_id": "444",
+        "proposed_amt": 10_000_000,
+        "drainable_surplus": 10_000_000,
+        "alias": "FeeCap-Peer",
+        "local_fee_rate": 10,
+        "local_ratio": 88.0,
+        "remote_pubkey": "03feecap",
+    }
+    probed = []
+
+    def fake_probe(**kwargs):
+        amt = kwargs["amt"]
+        probed.append(amt)
+        if amt >= 5_000_000:
+            return False, 0, 0, "FAILURE_REASON_TIMEOUT"
+        if amt >= 3_500_000:
+            # Succeeds via expensive fallback route (4,800 ppm > 4,000 ppm cap)
+            return True, round(amt * 0.0048), 2, None
+        # Within-cap route (3,200 ppm <= 4,000 ppm cap)
+        return True, round(amt * 0.0032), 3, None
+
+    with patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 3500, "estimated_onchain_fee": 153, "prepay_amt": 30_000}), \
+         patch.object(swap_out_loop, "query_route_to_loop", return_value=(True, 1000, 3)), \
+         patch.object(swap_out_loop, "send_prepay_probe", side_effect=fake_probe):
+        res = swap_out_loop.evaluate_single_candidate(
+            c=cand,
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            max_routing_fee_ppm=4000,
+            probe_steps=2,
+            probe_refine_steps=3,
+        )
+        assert res is not None
+        # 10M fail, 5M fail, 2.5M pass (3200 ppm), 3.75M over-cap -> hi=3.75M, 3.125M pass (3200 ppm) -> lo=3.125M, 3.4375M pass (3200 ppm) -> lo=3.4375M
+        assert probed == [10_000_000, 5_000_000, 2_500_000, 3_750_000, 3_125_000, 3_437_500]
+        assert res["proposed_amt"] == 3_437_500
+        assert res["exceeds_fee_cap"] is False
+        assert res["routing_ppm"] == 3200
+
+
+def test_evaluate_single_candidate_bisection_reuses_peer_channels_and_prunes_on_queryroutes_fail():
+    """fetch_node_channels runs at most once per candidate; queryroutes fail tightens hi without probing."""
+    cand = {
+        "chan_id": "555",
+        "proposed_amt": 10_000_000,
+        "drainable_surplus": 10_000_000,
+        "alias": "Bridge-Peer",
+        "local_fee_rate": 10,
+        "local_ratio": 90.0,
+        "remote_pubkey": "03bridgepeer",
+    }
+    loop_peers = {
+        "03hub1": [{"capacity": 20_000_000, "fee_rate_ppm": 2500, "fee_base_msat": 0, "max_htlc_sats": 19_000_000}],
+    }
+    peer_chans = [
+        {
+            "channel_id": "999",
+            "capacity": "20000000",
+            "node1_pub": "03bridgepeer",
+            "node2_pub": "03hub1",
+            "node1_policy": {"disabled": False, "fee_rate_milli_msat": "100", "fee_base_msat": "0", "max_htlc_msat": "19000000000"},
+        }
+    ]
+
+    def fake_qr(_cfg, _dest, amt, _cid, **_kw):
+        # Graph cannot even carry >= 7M
+        if amt >= 7_000_000:
+            return False, 0, 0
+        return True, 1000, 3
+
+    probe_amts = []
+
+    def fake_probe(**kwargs):
+        probe_amts.append(kwargs["amt"])
+        if kwargs["amt"] <= 6_500_000:
+            return True, round(kwargs["amt"] * 0.0026), 3, None
+        return False, 0, 0, "FAILURE_REASON_TIMEOUT"
+
+    with patch.object(swap_out_loop, "fetch_node_channels", return_value=peer_chans) as mock_fetch, \
+         patch.object(swap_out_loop, "get_loop_quote", return_value={"service_fee": 6250, "estimated_onchain_fee": 153, "prepay_amt": 30_000}), \
+         patch.object(swap_out_loop, "query_route_to_loop", side_effect=fake_qr), \
+         patch.object(swap_out_loop, "send_prepay_probe", side_effect=fake_probe):
+        res = swap_out_loop.evaluate_single_candidate(
+            c=cand,
+            config={},
+            loop_cmd=["litloop"],
+            loop_pubkey="02loop",
+            conf_target=6,
+            probe_timeout=15,
+            skip_prepay_probe=False,
+            max_routing_fee_ppm=4000,
+            probe_steps=2,
+            loop_peers=loop_peers,
+            probe_refine_steps=3,
+        )
+        assert res is not None
+        # fetch_node_channels called strictly once for the candidate across step-down + refinement
+        mock_fetch.assert_called_once()
+        # 10M rejected by queryroutes -> 5M probed & passes -> 7.5M rejected by queryroutes (NO probe!) -> 6.25M probed & passes -> 6.875M probed & fails
+        assert probe_amts == [5_000_000, 6_250_000, 6_875_000]
+        assert res["proposed_amt"] == 6_250_000
+
+
+def test_send_prepay_probe_preferred_hops_fast_path_and_dedup():
+    """preferred_hops probes the known-good explicit route first without waiting on sendpayment, and deduplicates on failure."""
+    # Case 1: preferred_hops succeeds immediately -> sendpayment (run_command) is NOT called!
+    recorded = []
+    with patch.object(swap_out_loop, "probe_explicit_route_to_loop", return_value=(True, 18_000, 3, None)) as mock_exp, \
+         patch.object(swap_out_loop, "run_command") as mock_sendpay:
+        ok, fee, hops, err = swap_out_loop.send_prepay_probe(
+            config={},
+            dest_pubkey="02loop",
+            amt=6_750_000,
+            outgoing_chan_id="1015381396218314752",
+            remote_pubkey="03peer",
+            timeout=8,
+            max_fee_sats=27_000,
+            bridge_hubs=["03hub1", "03hub2"],
+            preferred_hops=["03peer", "03hub1", "02loop"],
+            verified_route_out=recorded,
+        )
+        assert ok is True
+        assert fee == 18_000
+        assert hops == 3
+        assert err is None
+        assert recorded == ["03peer", "03hub1", "02loop"]
+        mock_exp.assert_called_once()
+        mock_sendpay.assert_not_called()
+
+    # Case 2: preferred_hops 3-hop bridge fails liquidity -> falls back to sendpayment & skips already-tried 03hub1 in bridge fallback
+    fail_out = {"failure_reason": "FAILURE_REASON_TIMEOUT"}
+    with patch.object(swap_out_loop, "probe_explicit_route_to_loop", return_value=(False, 0, 0, "TEMPORARY_CHANNEL_FAILURE")), \
+         patch.object(swap_out_loop, "run_command", return_value=(False, fail_out, "timeout")), \
+         patch.object(swap_out_loop, "probe_direct_route_to_loop", return_value=(False, 0, 0, "no direct")), \
+         patch.object(swap_out_loop, "probe_three_hop_bridges_to_loop", return_value=(True, 20_000, 3, None)) as mock_3hop:
+        ok, fee, hops, err = swap_out_loop.send_prepay_probe(
+            config={},
+            dest_pubkey="02loop",
+            amt=6_750_000,
+            outgoing_chan_id="1015381396218314752",
+            remote_pubkey="03peer",
+            timeout=8,
+            max_fee_sats=27_000,
+            bridge_hubs=["03hub1", "03hub2"],
+            preferred_hops=["03peer", "03hub1", "02loop"],
+        )
+        assert ok is True
+        assert fee == 20_000
+        # 03hub1 was already tried via preferred_hops, so only 03hub2 is passed to bridge fallback
+        assert mock_3hop.call_args[1]["bridge_hubs"] == ["03hub2"]
+
+
+def test_parse_arguments_and_main_probe_refine_steps_validation():
+    """Verify --probe-refine-steps CLI parsing, config fallback, and fail-fast bounds validation."""
+    with patch("sys.argv", ["swap_out-loop.py", "--probe-refine-steps", "4"]):
+        args = swap_out_loop.parse_arguments()
+        assert args.probe_refine_steps == 4
+
+    with patch("sys.argv", ["swap_out-loop.py"]):
+        args_default = swap_out_loop.parse_arguments()
+        assert args_default.probe_refine_steps is None
+
+    for bad_refine in (-1, 6):
+        mock_args = MagicMock()
+        mock_args.history = False
+        mock_args.capacity = None
+        mock_args.fee_limit = None
+        mock_args.min_ratio = None
+        mock_args.amt = 5_000_000
+        mock_args.conf_target = 6
+        mock_args.max_routing_fee = None
+        mock_args.fee_leeway_pct = None
+        mock_args.dest_addr = None
+        mock_args.dry_run = True
+        mock_args.auto_approve = False
+        mock_args.max_channels = 3
+        mock_args.channel = None
+        mock_args.workers = 1
+        mock_args.probe_timeout = 15
+        mock_args.skip_prepay_probe = False
+        mock_args.payment_timeout = None
+        mock_args.pubkey = False
+        mock_args.probe_steps = 2
+        mock_args.probe_refine_steps = bad_refine
+        mock_args.mpp_headroom_pct = None
+
+        with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
+             patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+             patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+             patch.object(swap_out_loop, "fetch_channels_lndg") as mock_fetch:
+            with pytest.raises(SystemExit) as exc_info:
+                swap_out_loop.main()
+            assert exc_info.value.code == 1
+            mock_fetch.assert_not_called()
+
+    # Invalid non-integer config value fails fast with exit 1
+    bad_cfg = configparser.ConfigParser()
+    bad_cfg.add_section("loop")
+    bad_cfg.set("loop", "probe_refine_steps", "not_an_int")
+    mock_args_cfg = MagicMock()
+    mock_args_cfg.history = False
+    mock_args_cfg.capacity = None
+    mock_args_cfg.fee_limit = None
+    mock_args_cfg.min_ratio = None
+    mock_args_cfg.amt = 5_000_000
+    mock_args_cfg.conf_target = 6
+    mock_args_cfg.max_routing_fee = None
+    mock_args_cfg.fee_leeway_pct = None
+    mock_args_cfg.dest_addr = None
+    mock_args_cfg.dry_run = True
+    mock_args_cfg.auto_approve = False
+    mock_args_cfg.max_channels = 3
+    mock_args_cfg.channel = None
+    mock_args_cfg.workers = 1
+    mock_args_cfg.probe_timeout = 15
+    mock_args_cfg.skip_prepay_probe = False
+    mock_args_cfg.payment_timeout = None
+    mock_args_cfg.pubkey = False
+    mock_args_cfg.probe_steps = 2
+    mock_args_cfg.probe_refine_steps = None
+    mock_args_cfg.mpp_headroom_pct = None
+
+    with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args_cfg), \
+         patch.object(swap_out_loop, "load_config", return_value=(bad_cfg, "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "fetch_channels_lndg") as mock_fetch:
+        with pytest.raises(SystemExit) as exc_info:
+            swap_out_loop.main()
+        assert exc_info.value.code == 1
+        mock_fetch.assert_not_called()
+
+
+def test_calculate_max_prepay_routing_fee():
+    """Verify loopd-aligned max prepay routing fee calculation (~2% + 10 sats)."""
+    assert swap_out_loop.calculate_max_prepay_routing_fee(30_000) == 610
+    assert swap_out_loop.calculate_max_prepay_routing_fee(0) == 0
+    assert swap_out_loop.calculate_max_prepay_routing_fee(-100) == 0
+    assert swap_out_loop.calculate_max_prepay_routing_fee(100) == 12
+
+
+def test_probe_prepay_reachability_multi_channel_and_no_explicit_fallback():
+    """probe_prepay_reachability passes repeated --outgoing_chan_id flags and NEVER uses buildroute/sendtoroute fallback."""
+    success_out = {
+        "failure_reason": "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
+        "htlcs": [
+            {
+                "failure": {"code": "INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS"},
+                "route": {"total_fees": "164", "hops": [{"pub_key": "03p"}, {"pub_key": "03h"}, {"pub_key": "02l"}]},
+            }
+        ],
+    }
+    with patch.object(swap_out_loop, "run_command", return_value=(True, success_out, None)) as mock_run:
+        ok, fee, hops, err = swap_out_loop.probe_prepay_reachability(
+            config={},
+            dest_pubkey="02loop",
+            prepay_amt=30_000,
+            outgoing_chan_ids=["1015381396218314752", "1021407819344183296"],
+            timeout=15,
+        )
+        assert ok is True
+        assert fee == 164
+        assert hops == 3
+        assert err is None
+        cmd = mock_run.call_args[0][0]
+        assert cmd[cmd.index("--amt") + 1] == "30000"
+        assert cmd[cmd.index("--fee_limit") + 1] == "610"
+        assert "--force" in cmd
+        assert "--json" in cmd
+        out_cids = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--outgoing_chan_id"]
+        assert out_cids == ["1015381396218314752", "1021407819344183296"]
+
+    # Failure must fail closed with ZERO explicit-route fallbacks
+    fail_out = {"failure_reason": "FAILURE_REASON_TIMEOUT"}
+    with patch.object(swap_out_loop, "run_command", return_value=(False, fail_out, "timeout")), \
+         patch.object(swap_out_loop, "probe_direct_route_to_loop") as mock_dir, \
+         patch.object(swap_out_loop, "probe_three_hop_bridges_to_loop") as mock_3h, \
+         patch.object(swap_out_loop, "probe_explicit_route_to_loop") as mock_exp:
+        ok, fee, hops, err = swap_out_loop.probe_prepay_reachability(
+            config={},
+            dest_pubkey="02loop",
+            prepay_amt=30_000,
+            outgoing_chan_ids="1015381396218314752",
+            timeout=15,
+        )
+        assert ok is False
+        assert fee == 0
+        assert hops == 0
+        assert "TIMEOUT" in (err or "")
+        mock_dir.assert_not_called()
+        mock_3h.assert_not_called()
+        mock_exp.assert_not_called()
+
+    # Invalid inputs fail closed
+    ok_bad, _, _, err_bad = swap_out_loop.probe_prepay_reachability({}, "02loop", 0, ["111"])
+    assert ok_bad is False
+    assert err_bad is not None
+    ok_empty, _, _, err_empty = swap_out_loop.probe_prepay_reachability({}, "02loop", 30_000, [])
+    assert ok_empty is False
+    assert err_empty is not None
+
+
+def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_modes():
+    """main() aborts headless/auto-approve on prepay failure, prompts on TTY, and skips on dry-run/skip-prepay-probe."""
+    healthy_cand = [
+        {
+            "chan_id": "1015381396218314752",
+            "alias": "lndnode08",
+            "remote_pubkey": "03lndnode08",
+            "capacity": 30_000_000,
+            "local_balance": 25_692_046,
+            "proposed_amt": 5_250_000,
+            "drainable_surplus": 24_000_000,
+            "local_ratio": 85.6,
+            "server_fee": 5250,
+            "onchain_fee": 153,
+            "routing_fee": 20_000,
+            "routing_ppm": 3_810,
+            "prepay_amt": 30_000,
+            "opportunity_cost": 50,
+            "total_cost": 25_453,
+            "effective_ppm": 4_848,
+            "exceeds_fee_cap": False,
+        }
+    ]
+
+    def _make_args(auto_approve=False, dry_run=False, skip_probe=False):
+        a = MagicMock()
+        a.history = False
+        a.capacity = None
+        a.fee_limit = 100
+        a.min_ratio = None
+        a.amt = 5_250_000
+        a.conf_target = 6
+        a.max_routing_fee = 5500
+        a.fee_leeway_pct = None
+        a.dest_addr = None
+        a.dry_run = dry_run
+        a.auto_approve = auto_approve
+        a.max_channels = 3
+        a.channel = None
+        a.workers = 1
+        a.probe_timeout = 15
+        a.skip_prepay_probe = skip_probe
+        a.payment_timeout = "10m"
+        a.pubkey = False
+        a.probe_steps = 2
+        a.probe_refine_steps = 3
+        a.mpp_headroom_pct = None
+        return a
+
+    # 1. --auto-approve fails closed on prepay probe timeout
+    with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=True)), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
+         patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+         patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
+         patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+         patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(False, 0, 0, "FAILURE_REASON_TIMEOUT")) as mock_prepay, \
+         patch.object(swap_out_loop, "execute_loop_out") as mock_exec:
+        with pytest.raises(SystemExit) as exc_info:
+            swap_out_loop.main()
+        assert exc_info.value.code == 1
+        mock_prepay.assert_called_once()
+        mock_exec.assert_not_called()
+
+    # 2. Interactive TTY prompts [y/N] on prepay failure -> 'n' cancels cleanly, 'y' proceeds
+    with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
+         patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+         patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
+         patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+         patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+         patch.object(swap_out_loop, "interactive_menu_select", return_value=healthy_cand[0]), \
+         patch("sys.stdin.isatty", return_value=True), \
+         patch("builtins.input", return_value="n") as mock_in, \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(False, 0, 0, "FAILURE_REASON_TIMEOUT")), \
+         patch.object(swap_out_loop, "execute_loop_out") as mock_exec:
+        with pytest.raises(SystemExit) as exc_info:
+            swap_out_loop.main()
+        assert exc_info.value.code == 0
+        mock_in.assert_called_once()
+        mock_exec.assert_not_called()
+
+    with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
+         patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+         patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
+         patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+         patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+         patch.object(swap_out_loop, "interactive_menu_select", return_value=healthy_cand[0]), \
+         patch("sys.stdin.isatty", return_value=True), \
+         patch("builtins.input", return_value="y"), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(False, 0, 0, "FAILURE_REASON_TIMEOUT")), \
+         patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "ok", "dry_run": False}) as mock_exec, \
+         patch.object(swap_out_loop, "monitor_loop"):
+        swap_out_loop.main()
+        mock_exec.assert_called_once()
+
+    # 2b. Non-TTY live run fails closed with exit 1 on prepay probe failure
+    with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
+         patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+         patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
+         patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+         patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+         patch.object(swap_out_loop, "interactive_menu_select", return_value=healthy_cand[0]), \
+         patch("sys.stdin.isatty", return_value=False), \
+         patch.object(swap_out_loop, "probe_prepay_reachability", return_value=(False, 0, 0, "FAILURE_REASON_TIMEOUT")), \
+         patch.object(swap_out_loop, "execute_loop_out") as mock_exec:
+        with pytest.raises(SystemExit) as exc_info:
+            swap_out_loop.main()
+        assert exc_info.value.code == 1
+        mock_exec.assert_not_called()
+
+    # 3. Skipped on --dry-run and on --skip-prepay-probe
+    for dry_flag, skip_flag in ((True, False), (False, True)):
+        with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=True, dry_run=dry_flag, skip_probe=skip_flag)), \
+             patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+             patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+             patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
+             patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+             patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
+             patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+             patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+             patch.object(swap_out_loop, "probe_prepay_reachability") as mock_prepay, \
+             patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "ok", "dry_run": dry_flag}), \
+             patch.object(swap_out_loop, "monitor_loop"):
+            swap_out_loop.main()
+            mock_prepay.assert_not_called()
+
+
+def test_fetch_live_channels_lnd_and_reconcile_balances_and_reserves():
+    """Reconciles stale LNDg balances against live LND v0.21.8 (scid) and legacy (chan_id) formats + reserves."""
+    mock_listchannels = {
+        "channels": [
+            {
+                # LND v0.21.8: hex chan_id + numeric scid
+                "chan_id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                "scid": "1015381396218314752",
+                "active": True,
+                "capacity": "30000000",
+                "local_balance": "25692046",
+                "remote_balance": "4200000",
+                "unsettled_balance": "100000",
+                "local_constraints": {"chan_reserve_sat": "2000000"},
+            },
+            {
+                # Legacy LND: numeric chan_id, no scid; channel went offline
+                "chan_id": "1021407819344183296",
+                "active": False,
+                "capacity": "7930000",
+                "local_balance": "7843854",
+                "remote_balance": "80000",
+                "local_chan_reserve_sat": "150000",
+            },
+        ]
+    }
+    with patch.object(swap_out_loop, "run_command", return_value=(True, mock_listchannels, None)):
+        live_map = swap_out_loop.fetch_live_channels_lnd({})
+        assert "1015381396218314752" in live_map
+        assert "1021407819344183296" in live_map
+
+    # Best-effort fallback when lncli fails
+    with patch.object(swap_out_loop, "run_command", return_value=(False, "", "lncli error")):
+        assert swap_out_loop.fetch_live_channels_lnd({}) == {}
+
+    lndg_channels = [
+        {
+            "chan_id": "1015381396218314752",
+            "alias": "lndnode08",
+            "remote_pubkey": "03lndnode08",
+            "is_active": True,
+            "is_open": True,
+            "capacity": 30_000_000,
+            "local_balance": 18_367_186,  # stale by 7.3M sats
+            "remote_balance": 11_600_000,
+            "local_fee_rate": 10,
+        },
+        {
+            "chan_id": "1021407819344183296",
+            "alias": "TennisNbtc",
+            "remote_pubkey": "03tennis",
+            "is_active": True,  # stale active flag
+            "is_open": True,
+            "capacity": 7_930_000,
+            "local_balance": 6_991_031,
+            "remote_balance": 900_000,
+            "local_fee_rate": 10,
+        },
+    ]
+    reconciled, updated_cnt = swap_out_loop.reconcile_channels_with_lnd(lndg_channels, live_map)
+    assert updated_cnt == 2
+    # Input list not mutated
+    assert lndg_channels[0]["local_balance"] == 18_367_186
+    # Live balance reconciled WITHOUT double-subtracting unsettled_balance
+    assert reconciled[0]["local_balance"] == 25_692_046
+    assert reconciled[0]["local_chan_reserve_sat"] == 2_000_000
+    assert reconciled[0]["unsettled_balance"] == 100_000
+    assert reconciled[1]["is_active"] is False
+
+    # filter_and_size_candidates honors live local_chan_reserve_sat (2M > 5% of 30M = 1.5M) and filters offline peer
+    cands = swap_out_loop.filter_and_size_candidates(reconciled, target_amt=24_000_000)
+    assert len(cands) == 1
+    assert cands[0]["chan_id"] == "1015381396218314752"
+    assert cands[0]["drainable_surplus"] == 25_692_046 - 2_000_000
+    assert cands[0]["local_chan_reserve_sat"] == 2_000_000
+
+    # validate_multi_channel_liquidity also respects negotiated local_chan_reserve_sat in raw_spendable
+    liq = swap_out_loop.validate_multi_channel_liquidity(
+        selected_channels=[
+            {
+                "capacity": 30_000_000,
+                "local_balance": 25_692_046,
+                "local_chan_reserve_sat": 2_000_000,
+                "drainable_surplus": 23_692_046,
+                "proposed_amt": 23_692_046,
+            }
+        ],
+        total_swap_amt=23_692_046,
+        max_routing_fee_sats=50_000,
+        prepay_amt=30_000,
+    )
+    # raw_spendable = 25,692,046 - 2,000,000 = 23,692,046 < 23,692,046 + 50k + 30k -> fail closed!
+    assert liq["ok"] is False
+    assert liq["severity"] == "error"
