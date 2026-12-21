@@ -44,6 +44,9 @@ MIN_CONF_TARGET = 6
 DEFAULT_PREPAY_SATS = 30_000
 DEFAULT_PROBE_STEPS = 2
 MAX_PROBE_STEPS = 4
+DEFAULT_PROBE_REFINE_STEPS = 3
+MAX_PROBE_REFINE_STEPS = 5
+MIN_REFINE_BRACKET_RATIO = 0.05  # Early-stop refinement when (hi - lo) < max(MIN_LOOP_OUT_SATS, 5% of initial_amt)
 DEFAULT_MAX_THREE_HOP_BRIDGES = 2
 DEFAULT_MPP_HEADROOM_PCT = 20.0
 MPP_MIN_SHARD_FRACTION = 0.125  # 1/8th shard: LND primary power-of-2 MPP splits (50%, 25%, 12.5%)
@@ -248,6 +251,96 @@ def fetch_channels_lndg(config: configparser.ConfigParser) -> List[Dict[str, Any
     return []
 
 
+def fetch_live_channels_lnd(config: Any, timeout: int = 15) -> Dict[str, Dict[str, Any]]:
+    """
+    Fetches live open channel balances, reserves, and active status from `lncli listchannels`.
+    Keys channels by numeric short channel ID (`scid` on LND v0.21.8+, falling back to `chan_id`).
+    Best-effort: returns {} on RPC error so callers cleanly fall back to LNDg data.
+    """
+    lncli_path = get_config_val(config, "paths", "lncli_path", "lncli")
+    lnd_params = get_lnd_connection_params(config)
+    cmd = [lncli_path, *lnd_params, "listchannels"]
+    success, output, _ = run_command(cmd, timeout=timeout, expect_json=True)
+    if not success or not isinstance(output, dict):
+        return {}
+
+    live_map: Dict[str, Dict[str, Any]] = {}
+    for ch in output.get("channels", []):
+        if not isinstance(ch, dict):
+            continue
+        scid = str(ch.get("scid") or "").strip()
+        key = scid if (scid and scid != "0") else str(ch.get("chan_id", "")).strip()
+        if key:
+            live_map[key] = ch
+    return live_map
+
+
+def reconcile_channels_with_lnd(
+    lndg_channels: List[Dict[str, Any]],
+    live_channels: Dict[str, Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Reconciles stale LNDg channel records against live `lncli listchannels` data.
+    Updates local/remote balance, capacity, live active status, unsettled_balance metadata,
+    and negotiated local_chan_reserve_sat without mutating inputs.
+    Note: LND's `local_balance` already excludes outgoing unsettled HTLCs, so unsettled_balance
+    is recorded as metadata rather than subtracted again.
+    """
+    if not live_channels:
+        return [dict(ch) for ch in lndg_channels], 0
+
+    def _parse_nonneg_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            parsed = int(val)
+            return parsed if parsed >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    reconciled: List[Dict[str, Any]] = []
+    updated_count = 0
+    for ch in lndg_channels:
+        updated = dict(ch)
+        cid = str(ch.get("chan_id", "")).strip()
+        live = live_channels.get(cid)
+        if isinstance(live, dict):
+            matched_any = False
+            live_local = _parse_nonneg_int(live.get("local_balance"))
+            if live_local is not None:
+                updated["local_balance"] = live_local
+                matched_any = True
+            live_remote = _parse_nonneg_int(live.get("remote_balance"))
+            if live_remote is not None:
+                updated["remote_balance"] = live_remote
+                matched_any = True
+            live_cap = _parse_nonneg_int(live.get("capacity"))
+            if live_cap is not None and live_cap > 0:
+                updated["capacity"] = live_cap
+                matched_any = True
+            live_unsettled = _parse_nonneg_int(live.get("unsettled_balance"))
+            if live_unsettled is not None:
+                updated["unsettled_balance"] = live_unsettled
+                matched_any = True
+            local_constraints = live.get("local_constraints")
+            raw_reserve = (
+                local_constraints.get("chan_reserve_sat")
+                if isinstance(local_constraints, dict) and local_constraints.get("chan_reserve_sat") is not None
+                else live.get("local_chan_reserve_sat")
+            )
+            live_reserve = _parse_nonneg_int(raw_reserve)
+            if live_reserve is not None:
+                updated["local_chan_reserve_sat"] = live_reserve
+                matched_any = True
+            if isinstance(live.get("active"), bool):
+                updated["is_active"] = live["active"]
+                matched_any = True
+            if matched_any:
+                updated_count += 1
+        reconciled.append(updated)
+    return reconciled, updated_count
+
+
 def filter_and_size_candidates(
     channels: List[Dict[str, Any]],
     target_amt: Optional[int] = None,
@@ -286,8 +379,9 @@ def filter_and_size_candidates(
         if local_ratio < min_local_ratio:
             continue
 
-        # Dynamic or fixed sizing
-        reserve = max(100_000, int(capacity * 0.05))
+        # Dynamic or fixed sizing (honoring negotiated local_chan_reserve_sat when live LND data is present)
+        chan_reserve = max(0, int(ch.get("local_chan_reserve_sat", 0) or 0))
+        reserve = max(100_000, int(capacity * 0.05), chan_reserve)
         drainable_surplus = max(0, local_balance - reserve)
 
         if target_amt is not None and target_amt > 0:
@@ -314,6 +408,8 @@ def filter_and_size_candidates(
             "local_balance": local_balance,
             "local_ratio": local_ratio,
             "local_fee_rate": local_fee_rate,
+            "local_chan_reserve_sat": chan_reserve,
+            "unsettled_balance": max(0, int(ch.get("unsettled_balance", 0) or 0)),
             "proposed_amt": proposed_amt,
             "drainable_surplus": drainable_surplus,
         }
@@ -491,6 +587,37 @@ def compute_step_probe_timeout(base_timeout: int, step_idx: int) -> int:
     if base_timeout <= 5:
         return max(1, base_timeout)
     return min(base_timeout, max(5, round(base_timeout * factor)))
+
+
+def compute_refine_min_bracket(
+    initial_amt: int,
+    min_amt: int = MIN_LOOP_OUT_SATS,
+    ratio: float = MIN_REFINE_BRACKET_RATIO,
+) -> int:
+    """
+    Computes the minimum bracket width (in satoshis) worth refining via bisection.
+    Prevents wasting live HTLC probes chasing small sat deltas.
+    """
+    proportional = int(max(0, initial_amt) * max(0.0, ratio))
+    return max(1, min_amt, proportional)
+
+
+def compute_bisection_midpoint(
+    lo: int,
+    hi: int,
+    min_bracket_sats: int,
+) -> Optional[int]:
+    """
+    Computes the next binary-search midpoint inside proven bracket (lo, hi).
+    Returns None when the bracket is invalid, narrower than min_bracket_sats,
+    or cannot produce an integer strictly between lo and hi.
+    """
+    if hi <= lo or (hi - lo) < max(1, min_bracket_sats):
+        return None
+    mid = (lo + hi) // 2
+    if mid <= lo or mid >= hi:
+        return None
+    return mid
 
 
 def fetch_node_channels(
@@ -752,6 +879,7 @@ def probe_three_hop_bridges_to_loop(
     timeout: int = 15,
     outgoing_chan_id: Optional[str] = None,
     max_fee_sats: Optional[int] = None,
+    winning_hops_out: Optional[List[str]] = None,
 ) -> Tuple[bool, int, int, Optional[str]]:
     """
     Probes candidate 3-hop bridges (`Local -> Peer -> Hub -> Loop`) sequentially
@@ -763,19 +891,157 @@ def probe_three_hop_bridges_to_loop(
     last_err: Optional[str] = "3-hop bridges lacked liquidity"
     per_bridge_timeout = min(timeout, 10)
     for hub in bridge_hubs:
+        hops = [remote_pubkey, hub, dest_pubkey]
         ok, fee, hops_count, err = probe_explicit_route_to_loop(
             config=config,
-            hops=[remote_pubkey, hub, dest_pubkey],
+            hops=hops,
             amt=amt,
             timeout=per_bridge_timeout,
             outgoing_chan_id=outgoing_chan_id,
             max_fee_sats=max_fee_sats,
         )
         if ok:
+            if winning_hops_out is not None:
+                winning_hops_out[:] = hops
             return True, fee, hops_count, None
         if err:
             last_err = err
     return False, 0, 0, last_err
+
+
+def _extract_route_hop_pubkeys(route: Any) -> List[str]:
+    """Extracts complete hop pubkey sequence from an LND route dict, or [] if incomplete."""
+    if not isinstance(route, dict):
+        return []
+    hops = route.get("hops")
+    if not isinstance(hops, list) or len(hops) < 2:
+        return []
+    pubkeys = [h.get("pub_key", "") for h in hops if isinstance(h, dict) and h.get("pub_key")]
+    return pubkeys if len(pubkeys) == len(hops) else []
+
+
+def _parse_sendpayment_probe_result(output: Any) -> Tuple[bool, int, int, List[str]]:
+    """
+    Inspects `lncli sendpayment --json` output for proof that a fake-hash probe reached
+    the destination (INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS / INCORRECT_PAYMENT_DETAILS).
+    Returns (reached_destination, verified_fee_sats, hops_count, hop_pubkeys).
+    """
+    if not isinstance(output, dict):
+        return False, 0, 0, []
+
+    htlcs = output.get("htlcs") or []
+    for htlc in htlcs:
+        if not isinstance(htlc, dict):
+            continue
+        failure = htlc.get("failure") or {}
+        code = failure.get("code", "")
+        if code in ["INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS", "INCORRECT_PAYMENT_DETAILS"]:
+            route = htlc.get("route") or {}
+            verified_fee = int(route.get("total_fees", 0))
+            hops_count = len(route.get("hops") or [])
+            return True, verified_fee, hops_count, _extract_route_hop_pubkeys(route)
+
+    failure_reason = output.get("failure_reason", "") or ""
+    payment_error = output.get("payment_error", "") or ""
+    acceptable_signals = [
+        "INCORRECT_PAYMENT_DETAILS",
+        "INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS",
+        "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
+    ]
+    if any(sig in failure_reason for sig in acceptable_signals) or any(
+        sig in payment_error for sig in acceptable_signals
+    ):
+        if htlcs and isinstance(htlcs[-1], dict):
+            last_route = htlcs[-1].get("route") or {}
+            verified_fee = int(last_route.get("total_fees", 0))
+            hops_count = len(last_route.get("hops") or [])
+            return True, verified_fee, hops_count, _extract_route_hop_pubkeys(last_route)
+        return True, 0, 0, []
+
+    return False, 0, 0, []
+
+
+def calculate_max_prepay_routing_fee(prepay_amt: int) -> int:
+    """
+    Mirrors loopd's default max prepay routing fee cap (~2% of prepay_amt + 10 sats, e.g. 610 sats for 30,000 sats).
+    Returns 0 for non-positive prepay_amt.
+    """
+    if prepay_amt <= 0:
+        return 0
+    return max(1, int(prepay_amt * 0.02) + 10)
+
+
+def probe_prepay_reachability(
+    config: Any,
+    dest_pubkey: str,
+    prepay_amt: int,
+    outgoing_chan_ids: Union[str, List[str]],
+    timeout: int = 15,
+    max_fee_sats: Optional[int] = None,
+) -> Tuple[bool, int, int, Optional[str]]:
+    """
+    Pre-flight native LND pathfinder (`SendPaymentV2`) reachability probe for Loop's
+    prepayment invoice (typically 30,000 sats) across the exact selected `outgoing_chan_ids`.
+
+    Intentionally does NOT fall back to explicit `buildroute`/`sendtoroute` because `loopd`
+    always routes prepayments using LND's native pathfinder restricted to `--channel`.
+    Catches small-channel low-fee routing tarpits before initiating a swap that would time out.
+    Returns (success, verified_fee_sats, hops_count, error_detail).
+    """
+    if isinstance(outgoing_chan_ids, str):
+        chan_list = [outgoing_chan_ids.strip()] if outgoing_chan_ids.strip() else []
+    elif isinstance(outgoing_chan_ids, list):
+        chan_list = [str(c).strip() for c in outgoing_chan_ids if str(c).strip()]
+    else:
+        chan_list = []
+
+    if not dest_pubkey or prepay_amt <= 0 or not chan_list:
+        return False, 0, 0, "Invalid prepay reachability probe parameters"
+
+    fee_limit = (
+        max_fee_sats
+        if (max_fee_sats is not None and max_fee_sats > 0)
+        else calculate_max_prepay_routing_fee(prepay_amt)
+    )
+    eff_timeout = max(1, int(timeout))
+
+    lncli_path = get_config_val(config, "paths", "lncli_path", "lncli")
+    lnd_params = get_lnd_connection_params(config)
+    fake_payment_hash = binascii.hexlify(os.urandom(32)).decode()
+
+    cmd = [
+        lncli_path,
+        *lnd_params,
+        "sendpayment",
+        "--dest",
+        dest_pubkey,
+        "--amt",
+        str(prepay_amt),
+        "--payment_hash",
+        fake_payment_hash,
+    ]
+    for cid in chan_list:
+        cmd.extend(["--outgoing_chan_id", cid])
+    cmd.extend(
+        [
+            "--timeout",
+            f"{eff_timeout}s",
+            "--fee_limit",
+            str(fee_limit),
+            "--force",
+            "--json",
+        ]
+    )
+
+    _, output, cmd_err = run_command(cmd, timeout=eff_timeout + 10, expect_json=True)
+    reached, verified_fee, hops_count, _ = _parse_sendpayment_probe_result(output)
+    if reached:
+        return True, verified_fee, hops_count, None
+
+    err_detail = cmd_err or "LND native pathfinder failed to route prepay"
+    if isinstance(output, dict):
+        err_detail = output.get("failure_reason") or output.get("payment_error") or err_detail
+    return False, 0, 0, err_detail
 
 
 def send_prepay_probe(
@@ -789,16 +1055,53 @@ def send_prepay_probe(
     max_fee_sats: Optional[int] = None,
     bridge_hubs: Optional[List[str]] = None,
     skip_direct_probe: bool = False,
+    preferred_hops: Optional[List[str]] = None,
+    verified_route_out: Optional[List[str]] = None,
 ) -> Tuple[bool, int, int, Optional[str]]:
     """
     Stage 2: Live route probe using a random 32-byte fake hash.
     Proves downstream liquidity without risking funds.
+    When preferred_hops is supplied (e.g. during bisection refinement), tests that
+    known-good explicit hop sequence first to avoid waiting on sendpayment timeouts.
     Falls back to direct 2-hop (`Local -> Peer -> Loop`) and fast 3-hop bridge
     (`Local -> Peer -> Hub -> Loop`) explicit probes when multi-hop sendpayment fails.
     Returns (success, verified_routing_fee, hops_count, error_detail).
     """
     if skip_probe:
         return True, 0, 0, None
+
+    effective_skip_direct = skip_direct_probe
+    effective_bridge_hubs = list(bridge_hubs) if bridge_hubs else []
+
+    # 0. Fast-path explicit probe of known-good hops (e.g. from prior bisection lower bound)
+    if preferred_hops and len(preferred_hops) >= 2:
+        ok_pref, fee_pref, hops_pref, err_pref = probe_explicit_route_to_loop(
+            config=config,
+            hops=preferred_hops,
+            amt=amt,
+            timeout=min(timeout, 10),
+            outgoing_chan_id=outgoing_chan_id,
+            max_fee_sats=max_fee_sats,
+        )
+        if ok_pref:
+            if verified_route_out is not None:
+                verified_route_out[:] = list(preferred_hops)
+            return True, fee_pref, hops_pref, None
+
+        # Avoid duplicating the exact same failed explicit probe in fallbacks below.
+        # 3-hop bridge fallback enforces the same max_fee_sats so always deduplicate it;
+        # direct 2-hop fallback can report over-cap routes so only skip it on non-fee failures.
+        pref_failed_fee_limit = bool(err_pref and "exceeds fee limit" in err_pref)
+        if not pref_failed_fee_limit and remote_pubkey and list(preferred_hops) == [remote_pubkey, dest_pubkey]:
+            effective_skip_direct = True
+        if (
+            remote_pubkey
+            and effective_bridge_hubs
+            and len(preferred_hops) == 3
+            and preferred_hops[0] == remote_pubkey
+            and preferred_hops[2] == dest_pubkey
+        ):
+            effective_bridge_hubs = [h for h in effective_bridge_hubs if h != preferred_hops[1]]
 
     lncli_path = get_config_val(config, "paths", "lncli_path", "lncli")
     lnd_params = get_lnd_connection_params(config)
@@ -826,39 +1129,15 @@ def send_prepay_probe(
 
     _, output, _ = run_command(cmd, timeout=timeout + 10, expect_json=True)
 
-    if isinstance(output, dict):
-        # 1. Check if any attempt reached Loop destination
-        htlcs = output.get("htlcs", [])
-        for htlc in htlcs:
-            failure = htlc.get("failure", {})
-            code = failure.get("code", "")
-            if code in ["INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS", "INCORRECT_PAYMENT_DETAILS"]:
-                route = htlc.get("route", {})
-                verified_fee = int(route.get("total_fees", 0))
-                hops_count = len(route.get("hops", []))
-                return True, verified_fee, hops_count, None
-
-        # Check top-level failure reason
-        failure_reason = output.get("failure_reason", "")
-        payment_error = output.get("payment_error", "")
-        acceptable_signals = [
-            "INCORRECT_PAYMENT_DETAILS",
-            "INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS",
-            "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
-        ]
-        if any(sig in failure_reason for sig in acceptable_signals) or any(
-            sig in payment_error for sig in acceptable_signals
-        ):
-            if htlcs:
-                last_route = htlcs[-1].get("route", {})
-                verified_fee = int(last_route.get("total_fees", 0))
-                hops_count = len(last_route.get("hops", []))
-                return True, verified_fee, hops_count, None
-            return True, 0, 0, None
+    reached, verified_fee, hops_count, hop_pks = _parse_sendpayment_probe_result(output)
+    if reached:
+        if verified_route_out is not None and hop_pks:
+            verified_route_out[:] = hop_pks
+        return True, verified_fee, hops_count, None
 
     # 2. Multi-hop probe failed. If peer has a direct channel to Loop, probe the direct 2-hop channel!
     succ_dir, fee_dir, hops_dir = False, 0, 0
-    if remote_pubkey and not skip_direct_probe:
+    if remote_pubkey and not effective_skip_direct:
         succ_dir, fee_dir, hops_dir, _ = probe_direct_route_to_loop(
             config,
             remote_pubkey,
@@ -872,25 +1151,32 @@ def send_prepay_probe(
             and max_fee_sats > 0
             and fee_dir > max_fee_sats
         )
-        if succ_dir and not (over_cap_dir and bridge_hubs):
+        if succ_dir and not (over_cap_dir and effective_bridge_hubs):
+            if verified_route_out is not None:
+                verified_route_out[:] = [remote_pubkey, dest_pubkey]
             return True, fee_dir, hops_dir, None
 
     # 3. Fast 3-hop bridge fallback (Local -> Peer -> Hub -> Loop)
-    if remote_pubkey and bridge_hubs:
-        succ_3h, fee_3h, hops_3h, _ = probe_three_hop_bridges_to_loop(
-            config=config,
-            remote_pubkey=remote_pubkey,
-            dest_pubkey=dest_pubkey,
-            amt=amt,
-            bridge_hubs=bridge_hubs,
-            timeout=timeout,
-            outgoing_chan_id=outgoing_chan_id,
-            max_fee_sats=max_fee_sats,
-        )
+    if remote_pubkey and effective_bridge_hubs:
+        bridge_kwargs: Dict[str, Any] = {
+            "config": config,
+            "remote_pubkey": remote_pubkey,
+            "dest_pubkey": dest_pubkey,
+            "amt": amt,
+            "bridge_hubs": effective_bridge_hubs,
+            "timeout": timeout,
+            "outgoing_chan_id": outgoing_chan_id,
+            "max_fee_sats": max_fee_sats,
+        }
+        if verified_route_out is not None:
+            bridge_kwargs["winning_hops_out"] = verified_route_out
+        succ_3h, fee_3h, hops_3h, _ = probe_three_hop_bridges_to_loop(**bridge_kwargs)
         if succ_3h:
             return True, fee_3h, hops_3h, None
 
     if succ_dir:
+        if verified_route_out is not None:
+            verified_route_out[:] = [remote_pubkey, dest_pubkey]
         return True, fee_dir, hops_dir, None
 
     err_detail = "Insufficient liquidity on route to Loop"
@@ -1640,11 +1926,19 @@ def validate_multi_channel_liquidity(
     headroom_sats = total_drainable - recommended_required
     utilization_pct = (recommended_required / total_drainable * 100.0) if total_drainable > 0 else 100.0
 
-    # Check raw LND 1% reserve spendable capacity when local_balance & capacity are present
+    # Check raw LND reserve spendable capacity (honoring live local_chan_reserve_sat when present)
     raw_spendable = None
     if selected_channels and all("local_balance" in c and "capacity" in c for c in selected_channels):
         raw_spendable = sum(
-            max(0, int(c["local_balance"]) - max(100_000, int(int(c["capacity"]) * 0.01)))
+            max(
+                0,
+                int(c["local_balance"])
+                - max(
+                    100_000,
+                    int(int(c["capacity"]) * 0.01),
+                    max(0, int(c.get("local_chan_reserve_sat", 0) or 0)),
+                ),
+            )
             for c in selected_channels
         )
 
@@ -1968,10 +2262,13 @@ def evaluate_single_candidate(
     probe_steps: int = DEFAULT_PROBE_STEPS,
     loop_peers: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     local_pubkey: str = "",
+    probe_refine_steps: int = DEFAULT_PROBE_REFINE_STEPS,
 ) -> Optional[Dict[str, Any]]:
     """
     Evaluates a single candidate channel via queryroutes and live prepay probing,
-    with bounded iterative halving (e.g. 100% -> 50% -> 25%) and fast 3-hop bridge fallback.
+    with bounded iterative halving (e.g. 100% -> 50% -> 25%), smart binary-search
+    liquidity refinement on the proven (lo, hi) bracket after step-down, and fast
+    3-hop bridge fallback.
     """
     chan_id = c["chan_id"]
     initial_amt = int(c["proposed_amt"])
@@ -1995,28 +2292,26 @@ def evaluate_single_candidate(
 
     peer_channels: Optional[List[Dict[str, Any]]] = None
 
-    verified_amt: Optional[int] = None
-    actual_fee = 0
-    actual_hops = 0
-    last_err: Optional[str] = None
-
-    for step_idx, step_amt in enumerate(probe_amounts):
-        if step_idx > 0:
-            log(f"    ↳ Stepping down probe for {alias[:20]} to {step_amt:,} sats (step {step_idx}/{len(probe_amounts) - 1})...")
+    def _probe_at_amount(
+        target_amt: int,
+        step_timeout: int,
+        preferred_hops: Optional[List[str]] = None,
+        capture_route: bool = False,
+    ) -> Tuple[bool, int, int, Optional[str], List[str]]:
+        nonlocal peer_channels
 
         step_max_fee_sats = (
-            ppm_to_sats(step_amt, max_routing_fee_ppm)
+            ppm_to_sats(target_amt, max_routing_fee_ppm)
             if max_routing_fee_ppm is not None and max_routing_fee_ppm > 0
             else None
         )
-        step_timeout = compute_step_probe_timeout(probe_timeout, step_idx)
 
-        # Skip doomed 2-hop direct buildroute when Loop peer graph shows no direct channel capable of step_amt
+        # Skip doomed 2-hop direct buildroute when Loop peer graph shows no direct channel capable of target_amt
         step_skip_direct = False
         if loop_peers and remote_pubkey:
             direct_policies = loop_peers.get(remote_pubkey, [])
             step_skip_direct = not any(
-                int(p.get("capacity", 0)) >= step_amt and int(p.get("max_htlc_sats", 0)) >= step_amt
+                int(p.get("capacity", 0)) >= target_amt and int(p.get("max_htlc_sats", 0)) >= target_amt
                 for p in direct_policies
             )
 
@@ -2024,14 +2319,13 @@ def evaluate_single_candidate(
         route_ok, route_fee, hops = query_route_to_loop(
             config,
             loop_pubkey,
-            step_amt,
+            target_amt,
             chan_id,
             dry_run=False,
             max_fee_sats=step_max_fee_sats,
         )
         if not route_ok:
-            last_err = "Queryroutes found no route to Loop node"
-            continue
+            return False, 0, 0, "Queryroutes found no route to Loop node", []
 
         # Prepare 3-hop bridge hubs once per candidate when Loop peer graph is available
         bridge_hubs: Optional[List[str]] = None
@@ -2044,7 +2338,7 @@ def evaluate_single_candidate(
                     remote_pubkey=remote_pubkey,
                     dest_pubkey=loop_pubkey,
                     loop_peers=loop_peers,
-                    amt=step_amt,
+                    amt=target_amt,
                     max_routing_fee_ppm=max_routing_fee_ppm,
                     max_bridges=DEFAULT_MAX_THREE_HOP_BRIDGES,
                     local_pubkey=local_pubkey,
@@ -2052,10 +2346,11 @@ def evaluate_single_candidate(
                 )
 
         # Stage 2: Prepay probe with fake hash (proves live liquidity without spending funds)
+        captured_route: List[str] = []
         probe_kwargs: Dict[str, Any] = {
             "config": config,
             "dest_pubkey": loop_pubkey,
-            "amt": step_amt,
+            "amt": target_amt,
             "outgoing_chan_id": chan_id,
             "remote_pubkey": remote_pubkey,
             "timeout": step_timeout,
@@ -2066,46 +2361,151 @@ def evaluate_single_candidate(
             probe_kwargs["bridge_hubs"] = bridge_hubs
         if step_skip_direct:
             probe_kwargs["skip_direct_probe"] = True
+        if preferred_hops:
+            probe_kwargs["preferred_hops"] = preferred_hops
+        if capture_route:
+            probe_kwargs["verified_route_out"] = captured_route
 
         probe_ok, verified_fee, verified_hops, probe_err = send_prepay_probe(**probe_kwargs)
         if not probe_ok:
-            last_err = probe_err or "Insufficient liquidity on route to Loop"
+            return False, 0, 0, probe_err or "Insufficient liquidity on route to Loop", []
+
+        if skip_prepay_probe:
+            eff_fee = route_fee
+            eff_hops = hops
+        else:
+            eff_fee = verified_fee if verified_hops > 0 else route_fee
+            eff_hops = verified_hops if verified_hops > 0 else hops
+        return True, eff_fee, eff_hops, None, captured_route
+
+    verified_amt: Optional[int] = None
+    verified_step_idx = 0
+    last_failed_amt: Optional[int] = None
+    verified_route: List[str] = []
+    actual_fee = 0
+    actual_hops = 0
+    last_err: Optional[str] = None
+
+    for step_idx, step_amt in enumerate(probe_amounts):
+        if step_idx > 0:
+            log(f"    ↳ Stepping down probe for {alias[:20]} to {step_amt:,} sats (step {step_idx}/{len(probe_amounts) - 1})...")
+
+        step_timeout = compute_step_probe_timeout(probe_timeout, step_idx)
+        ok, fee, hops, err, route_hops = _probe_at_amount(
+            step_amt,
+            step_timeout,
+            capture_route=(not skip_prepay_probe and probe_refine_steps > 0 and step_idx > 0),
+        )
+        if not ok:
+            last_failed_amt = step_amt
+            last_err = err
             continue
 
         verified_amt = step_amt
-        if skip_prepay_probe:
-            actual_fee = route_fee
-            actual_hops = hops
-        else:
-            actual_fee = verified_fee if verified_hops > 0 else route_fee
-            actual_hops = verified_hops if verified_hops > 0 else hops
+        verified_step_idx = step_idx
+        actual_fee = fee
+        actual_hops = hops
+        verified_route = route_hops
         break
 
     if verified_amt is None:
         log(f"    ✗ Prepay probe failed for {alias[:20]}: {last_err}")
         return None
 
+    # Smart bounded binary-search refinement on proven bracket (lo, hi) when a step-down occurred
+    step_down_amt = verified_amt
+    refine_probes_run = 0
+    refine_bracket: Optional[Tuple[int, int]] = None
+
+    def _exceeds_cap(amt_val: int, fee_val: int) -> bool:
+        if max_routing_fee_ppm is None or max_routing_fee_ppm <= 0 or amt_val <= 0:
+            return False
+        return round((fee_val / amt_val) * 1_000_000) > max_routing_fee_ppm
+
+    if (
+        not skip_prepay_probe
+        and probe_refine_steps > 0
+        and verified_step_idx > 0
+        and last_failed_amt is not None
+        and last_failed_amt > verified_amt
+    ):
+        lo = verified_amt
+        hi = last_failed_amt
+        min_bracket_sats = compute_refine_min_bracket(initial_amt)
+        lo_exceeds_cap = _exceeds_cap(lo, actual_fee)
+
+        for refine_idx in range(1, probe_refine_steps + 1):
+            mid = compute_bisection_midpoint(lo, hi, min_bracket_sats)
+            if mid is None:
+                log(
+                    f"    ↳ Stopping refinement early for {alias[:20]} "
+                    f"(bracket {hi - lo:,} < {min_bracket_sats:,} sat threshold)."
+                )
+                break
+
+            refine_probes_run += 1
+            refine_timeout = compute_step_probe_timeout(probe_timeout, verified_step_idx + refine_idx)
+            log(
+                f"    ↳ Refining {alias[:20]} [{lo:,} .. {hi:,}] "
+                f"(step {refine_idx}/{probe_refine_steps}): probing {mid:,} sats..."
+            )
+            mid_ok, mid_fee, mid_hops, mid_err, mid_route = _probe_at_amount(
+                mid,
+                refine_timeout,
+                preferred_hops=verified_route if verified_route else None,
+                capture_route=True,
+            )
+            if not mid_ok:
+                hi = mid
+                log(f"      ↓ {mid:,} sats failed ({mid_err}) → bracket [{lo:,} .. {hi:,}]")
+                continue
+
+            mid_ppm = round((mid_fee / mid) * 1_000_000) if mid > 0 else 0
+            mid_exceeds_cap = _exceeds_cap(mid, mid_fee)
+            if not lo_exceeds_cap and mid_exceeds_cap:
+                hi = mid
+                log(
+                    f"      ↓ {mid:,} sats exceeded {max_routing_fee_ppm:,} ppm cap "
+                    f"({mid_ppm:,} ppm) → preserving within-cap bracket [{lo:,} .. {hi:,}]"
+                )
+                continue
+
+            lo = mid
+            verified_amt = mid
+            actual_fee = mid_fee
+            actual_hops = mid_hops
+            lo_exceeds_cap = mid_exceeds_cap
+            if mid_route:
+                verified_route = mid_route
+            log(
+                f"      ↑ {mid:,} sats verified ({mid_hops} hops, {mid_ppm:,} ppm) "
+                f"→ bracket [{lo:,} .. {hi:,}]"
+            )
+
+        refine_bracket = (lo, hi)
+
     # Fetch Loop quote sized accurately to verified_amt (avoids wasted RPCs on failed candidates)
     quote = get_loop_quote(loop_cmd, verified_amt, conf_target=conf_target, dry_run=False)
 
     routing_ppm = round((actual_fee / verified_amt) * 1_000_000) if verified_amt > 0 else 0
-    exceeds_fee_cap = bool(
-        max_routing_fee_ppm is not None
-        and max_routing_fee_ppm > 0
-        and routing_ppm > max_routing_fee_ppm
-    )
+    exceeds_fee_cap = _exceeds_cap(verified_amt, actual_fee)
     stepped_down = verified_amt < initial_amt
+    refined = verified_amt > step_down_amt
 
     cap_note = (
         f" [⚠ exceeds {max_routing_fee_ppm:,} ppm cap]"
         if exceeds_fee_cap
         else ""
     )
-    step_note = (
-        f" [stepped down from {initial_amt:,} → {verified_amt:,} sats]"
-        if stepped_down
-        else ""
-    )
+    if refined:
+        step_note = (
+            f" [stepped down & refined from {initial_amt:,} → {verified_amt:,} sats "
+            f"(step {step_down_amt:,}, {refine_probes_run} refine probes)]"
+        )
+    elif stepped_down:
+        step_note = f" [stepped down from {initial_amt:,} → {verified_amt:,} sats]"
+    else:
+        step_note = ""
     log(
         f"    ✓ Route verified with live liquidity for {alias[:20]} "
         f"({actual_hops} hops, {actual_fee:,} sat / {routing_ppm:,} ppm routing fee){step_note}{cap_note}."
@@ -2127,6 +2527,9 @@ def evaluate_single_candidate(
     c_eval["verified_amt"] = verified_amt
     c_eval["initial_proposed_amt"] = initial_amt
     c_eval["probe_step_down"] = stepped_down
+    c_eval["probe_refined"] = refined
+    if refine_bracket is not None:
+        c_eval["probe_refine_bracket"] = refine_bracket
     if stepped_down:
         orig_surplus = int(c_eval.get("drainable_surplus", verified_amt))
         c_eval["drainable_surplus"] = min(orig_surplus, verified_amt)
@@ -2251,6 +2654,12 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=None,
         help=f"Maximum iterative halving step-downs when a full-size probe fails (0 to disable, max {MAX_PROBE_STEPS}, default from config or {DEFAULT_PROBE_STEPS}).",
+    )
+    parser.add_argument(
+        "--probe-refine-steps",
+        type=int,
+        default=None,
+        help=f"Maximum binary-search refinement probes after a stepped-down probe succeeds (0 to disable, max {MAX_PROBE_REFINE_STEPS}, default from config or {DEFAULT_PROBE_REFINE_STEPS}).",
     )
     parser.add_argument(
         "--skip-prepay-probe",
@@ -2395,6 +2804,19 @@ def main():
         if getattr(args, "probe_steps", None) is not None
         else config.getint("loop", "probe_steps", fallback=DEFAULT_PROBE_STEPS)
     )
+    raw_probe_refine = getattr(args, "probe_refine_steps", None)
+    if isinstance(raw_probe_refine, int) and not isinstance(raw_probe_refine, bool):
+        probe_refine_steps = raw_probe_refine
+    else:
+        try:
+            probe_refine_steps = config.getint("loop", "probe_refine_steps", fallback=DEFAULT_PROBE_REFINE_STEPS)
+        except ValueError:
+            print_color(
+                f"Error: [loop] probe_refine_steps must be an integer between 0 and {MAX_PROBE_REFINE_STEPS}.",
+                Colors.FAIL,
+                bold=True,
+            )
+            sys.exit(1)
     local_pubkey = get_config_val(config, "info", "node", "").strip()
     effective_max_routing_fee_ppm = (
         args.max_routing_fee
@@ -2424,6 +2846,14 @@ def main():
         print_color(f"Error: --probe-steps must be between 0 and {MAX_PROBE_STEPS}.", Colors.FAIL, bold=True)
         sys.exit(1)
 
+    if probe_refine_steps < 0 or probe_refine_steps > MAX_PROBE_REFINE_STEPS:
+        print_color(
+            f"Error: --probe-refine-steps must be between 0 and {MAX_PROBE_REFINE_STEPS}.",
+            Colors.FAIL,
+            bold=True,
+        )
+        sys.exit(1)
+
     if effective_max_routing_fee_ppm is not None and effective_max_routing_fee_ppm < 0:
         print_color("Error: --max-routing-fee (PPM) must be >= 0.", Colors.FAIL, bold=True)
         sys.exit(1)
@@ -2450,6 +2880,12 @@ def main():
     if not channels:
         print_color("No channels found or could not connect to LNDg API. Exiting.", Colors.FAIL)
         sys.exit(1)
+
+    live_channels = fetch_live_channels_lnd(config, timeout=min(probe_timeout, 15))
+    if live_channels:
+        channels, reconciled_cnt = reconcile_channels_with_lnd(channels, live_channels)
+        if reconciled_cnt > 0:
+            print(f"Reconciled live balances & reserves for {reconciled_cnt} channel(s) via lncli listchannels.")
 
     print(f"Filtering candidates (min_capacity: {min_capacity:,} sat, max_fee: {max_fee_ppm} ppm, min_ratio: {min_local_ratio}%)...")
     candidates = filter_and_size_candidates(
@@ -2513,6 +2949,7 @@ def main():
                     probe_steps=probe_steps,
                     loop_peers=loop_peers,
                     local_pubkey=local_pubkey,
+                    probe_refine_steps=probe_refine_steps,
                 )
                 for c in top_candidates
             ]
@@ -2535,6 +2972,7 @@ def main():
                 probe_steps=probe_steps,
                 loop_peers=loop_peers,
                 local_pubkey=local_pubkey,
+                probe_refine_steps=probe_refine_steps,
             )
             if res:
                 evaluated_candidates.append(res)
@@ -2812,15 +3250,61 @@ def main():
                 Colors.OKCYAN,
             )
 
-    # Require explicit confirmation on interactive TTY live runs when routing/headroom warns,
+    # Pre-flight native LND pathfinder check for Loop's prepayment invoice across the exact selected channels.
+    # Catches small-channel low-fee routing tarpits before initiating a swap that would time out waiting on prepay.
+    prepay_warning = False
+    if not args.dry_run and not args.skip_prepay_probe and prepay_amt > 0:
+        max_prepay_fee = calculate_max_prepay_routing_fee(prepay_amt)
+        print_color(
+            f"Probing {prepay_amt:,} sat Loop prepay reachability via LND pathfinder "
+            f"(fee cap {max_prepay_fee:,} sats)...",
+            Colors.OKCYAN,
+        )
+        prepay_ok, prepay_fee, prepay_hops, prepay_err = probe_prepay_reachability(
+            config=config,
+            dest_pubkey=loop_pubkey,
+            prepay_amt=prepay_amt,
+            outgoing_chan_ids=chan_ids,
+            timeout=probe_timeout,
+            max_fee_sats=max_prepay_fee,
+        )
+        if prepay_ok:
+            print_color(
+                f"✓ Prepay route verified via LND pathfinder "
+                f"({prepay_hops} hops, {prepay_fee:,} sat fee).",
+                Colors.OKGREEN,
+            )
+        else:
+            prepay_warning = True
+            print_color(
+                f"Warning: {prepay_amt:,} sat Loop prepay probe failed LND native pathfinding "
+                f"within {max_prepay_fee:,} sats ({prepay_err}).",
+                Colors.WARNING,
+                bold=True,
+            )
+            print_color(
+                "  loopd routes the 30k sat prepay via LND's native pathfinder restricted to the selected channel(s). "
+                "Add a channel with a direct/low-fee path to LOOP or check `lncli getmccfg` / `lnd.conf` "
+                "(routerrpc.attemptcost, routerrpc.minrtprob, apriori.hopprob).",
+                Colors.WARNING,
+            )
+            if args.auto_approve:
+                print_color(
+                    "Aborting auto-approved swap because LND native pathfinder failed to route the Loop prepay.",
+                    Colors.FAIL,
+                    bold=True,
+                )
+                sys.exit(1)
+
+    # Require explicit confirmation on interactive TTY live runs when routing/headroom/prepay warns,
     # and fail closed on non-TTY live runs (e.g. auto-batched without --auto-approve).
     fee_cap_warning = max_rf > 0 and max_rf < probed_routing_fee
     headroom_warning = liq_check["severity"] == "warning" and not tight_headroom_accepted
-    has_exec_warning = fee_cap_warning or headroom_warning
+    has_exec_warning = fee_cap_warning or headroom_warning or prepay_warning
     if has_exec_warning and not args.auto_approve and not args.dry_run:
         if sys.stdin.isatty():
             try:
-                confirm = input("Proceed despite routing/headroom warning(s)? [y/N]: ").strip().lower()
+                confirm = input("Proceed despite routing/headroom/prepay warning(s)? [y/N]: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 confirm = "n"
             if confirm not in ("y", "yes"):
@@ -2828,7 +3312,7 @@ def main():
                 sys.exit(0)
         else:
             print_color(
-                "Aborting non-interactive live swap due to routing fee or MPP liquidity headroom warning(s). "
+                "Aborting non-interactive live swap due to routing fee, MPP liquidity headroom, or prepay reachability warning(s). "
                 "Adjust --amt / --max-routing-fee, add channels, or run interactively.",
                 Colors.FAIL,
                 bold=True,
