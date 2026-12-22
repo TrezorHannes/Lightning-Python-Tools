@@ -136,8 +136,9 @@ mpp_headroom_pct = 20
 # payment_timeout = 10m
 # Maximum number of outgoing channels to batch in a multi-channel Loop Out (default: 3)
 max_channels = 3
-# Loop daemon connection parameters (used if loop_command is 'loop' instead of 'litloop')
-# rpcserver = localhost:8443
+# Loop daemon connection parameters (used when loop_command is 'loop' or falls back from 'litloop' to 'loop')
+# Uses IPv4 127.0.0.1:8443 by default when ~/.lit/tls.cert is present to avoid IPv6 [::1] dial failures on IPv4-only hosts
+# rpcserver = 127.0.0.1:8443
 # tlscertpath = ~/.lit/tls.cert
 
 [database]

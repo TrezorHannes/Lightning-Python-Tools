@@ -757,7 +757,7 @@ def test_multi_channel_fixed_amount_and_max_fee_budget():
     config.set("loop", "fee_leeway_pct", "100.0")
     config.set("loop", "fee_leeway_base_sats", "500")
 
-    with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args),          patch.object(swap_out_loop, "load_config", return_value=(config, "/tmp")),          patch.object(swap_out_loop, "setup_logger") as mock_setup_logger,          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10000000, "local_balance": 8000000, "local_fee_rate": 5, "chan_id": "111", "alias": "node"}]),          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates),          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}),          patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c),          patch.object(swap_out_loop, "interactive_menu_select", return_value=mock_candidates),          patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "mock-swap-id", "dry_run": True}) as mock_exec:
+    with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args),          patch.object(swap_out_loop, "load_config", return_value=(config, "/tmp")),          patch.object(swap_out_loop, "setup_logger") as mock_setup_logger,          patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")),          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10000000, "local_balance": 8000000, "local_fee_rate": 5, "chan_id": "111", "alias": "node"}]),          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates),          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}),          patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c),          patch.object(swap_out_loop, "interactive_menu_select", return_value=mock_candidates),          patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "mock-swap-id", "dry_run": True}) as mock_exec:
 
         mock_logger = MagicMock()
         mock_setup_logger.return_value = mock_logger
@@ -1216,6 +1216,7 @@ def test_main_max_routing_fee_ppm_converts_to_sats():
     with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
          patch.object(swap_out_loop, "load_config", return_value=(config, "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_000_000, "local_fee_rate": 10, "chan_id": "111", "alias": "Peer-A"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -1295,6 +1296,7 @@ def test_main_aborts_auto_approve_when_probed_fee_exceeds_ppm_cap():
     with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_885_344, "local_fee_rate": 0, "chan_id": "896468114071224320", "alias": "block-iad-1"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -1441,6 +1443,7 @@ def test_main_fails_closed_non_tty_live_with_warning():
     with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 15_000_000, "local_balance": 14_000_000, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -1498,6 +1501,7 @@ def test_main_unbounded_fee_uses_probed_routing_fee_for_liquidity_check():
     with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_000_000, "local_fee_rate": 10, "chan_id": "111", "alias": "Peer-A"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2028,6 +2032,7 @@ def test_main_auto_approve_fails_closed_when_single_stepped_down_channel_below_a
     with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 22_370_237, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=stepped_down_candidate), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2228,6 +2233,7 @@ def test_main_interactive_tty_overwrite_when_insufficient_liquidity():
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args()), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2247,6 +2253,7 @@ def test_main_interactive_tty_overwrite_when_insufficient_liquidity():
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args()), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2298,6 +2305,7 @@ def test_main_interactive_tty_tight_headroom_choice_overwrite_or_keep():
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args()), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2315,6 +2323,7 @@ def test_main_interactive_tty_tight_headroom_choice_overwrite_or_keep():
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args()), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2358,6 +2367,7 @@ def test_main_interactive_overwrite_still_enforces_fee_cap_warning():
     with patch.object(swap_out_loop, "parse_arguments", return_value=a), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -2407,6 +2417,7 @@ def test_main_headless_auto_approve_remains_fail_closed_with_safe_max_hint(capsy
     with patch.object(swap_out_loop, "parse_arguments", return_value=a), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_892_866, "local_fee_rate": 10, "chan_id": "1", "alias": "a"}]), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=channels), \
          patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
@@ -3197,6 +3208,7 @@ def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_mode
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=True)), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
          patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
@@ -3214,6 +3226,7 @@ def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_mode
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
          patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
@@ -3233,6 +3246,7 @@ def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_mode
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
          patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
@@ -3251,6 +3265,7 @@ def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_mode
     with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=False)), \
          patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
          patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
          patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
          patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
          patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
@@ -3270,6 +3285,7 @@ def test_main_prepay_reachability_fail_closed_auto_approve_and_tty_and_skip_mode
         with patch.object(swap_out_loop, "parse_arguments", return_value=_make_args(auto_approve=True, dry_run=dry_flag, skip_probe=skip_flag)), \
              patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
              patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+             patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(True, "ok")), \
              patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 30_000_000, "local_balance": 25_692_046, "local_fee_rate": 10, "chan_id": "1015381396218314752", "alias": "lndnode08"}]), \
              patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
              patch.object(swap_out_loop, "filter_and_size_candidates", return_value=healthy_cand), \
@@ -3376,3 +3392,278 @@ def test_fetch_live_channels_lnd_and_reconcile_balances_and_reserves():
     # raw_spendable = 25,692,046 - 2,000,000 = 23,692,046 < 23,692,046 + 50k + 30k -> fail closed!
     assert liq["ok"] is False
     assert liq["severity"] == "error"
+
+
+def test_resolve_loop_command_defaults_to_ipv4_loopback_and_honors_config():
+    """Fallback litloop -> loop defaults to 127.0.0.1:8443 (IPv4) and honors [loop] rpcserver & tlscertpath."""
+    expected_default_tls = os.path.expanduser("~/.lit/tls.cert")
+
+    # 1. litloop missing, loop present, ~/.lit/tls.cert exists, no config overrides -> IPv4 127.0.0.1:8443
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/loop" if b == "loop" else None), \
+         patch("os.path.exists", return_value=True):
+        cmd = swap_out_loop.resolve_loop_command(configparser.ConfigParser())
+        assert cmd == ["loop", "--rpcserver=127.0.0.1:8443", f"--tlscertpath={expected_default_tls}"]
+
+    # 2. litloop missing, loop present, explicit [loop] rpcserver & tlscertpath override defaults
+    cfg_override = configparser.ConfigParser()
+    cfg_override.add_section("loop")
+    cfg_override.set("loop", "rpcserver", "127.0.0.1:9443")
+    cfg_override.set("loop", "tlscertpath", "~/custom-lit/tls.cert")
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/loop" if b == "loop" else None), \
+         patch("os.path.exists", return_value=True):
+        cmd = swap_out_loop.resolve_loop_command(cfg_override)
+        assert cmd == [
+            "loop",
+            "--rpcserver=127.0.0.1:9443",
+            f"--tlscertpath={os.path.expanduser('~/custom-lit/tls.cert')}",
+        ]
+
+    # 3. Only [loop] rpcserver set and no ~/.lit/tls.cert -> pass rpcserver only
+    cfg_rpc_only = configparser.ConfigParser()
+    cfg_rpc_only.add_section("loop")
+    cfg_rpc_only.set("loop", "rpcserver", "10.0.0.5:11010")
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/loop" if b == "loop" else None), \
+         patch("os.path.exists", return_value=False):
+        cmd = swap_out_loop.resolve_loop_command(cfg_rpc_only)
+        assert cmd == ["loop", "--rpcserver=10.0.0.5:11010"]
+
+    # 4. Only [loop] tlscertpath set and no ~/.lit/tls.cert -> default rpcserver 127.0.0.1:8443 + expanded tlscertpath
+    cfg_tls_only = configparser.ConfigParser()
+    cfg_tls_only.add_section("loop")
+    cfg_tls_only.set("loop", "tlscertpath", "/etc/lit/tls.cert")
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/loop" if b == "loop" else None), \
+         patch("os.path.exists", return_value=False):
+        cmd = swap_out_loop.resolve_loop_command(cfg_tls_only)
+        assert cmd == ["loop", "--rpcserver=127.0.0.1:8443", "--tlscertpath=/etc/lit/tls.cert"]
+
+    # 5. No config overrides and no ~/.lit/tls.cert -> plain ["loop"] (standalone loopd)
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/loop" if b == "loop" else None), \
+         patch("os.path.exists", return_value=False):
+        cmd = swap_out_loop.resolve_loop_command(configparser.ConfigParser())
+        assert cmd == ["loop"]
+
+    # 6. litloop binary exists in PATH -> ["litloop"]
+    with patch("shutil.which", side_effect=lambda b: "/usr/local/bin/litloop" if b == "litloop" else None):
+        cmd = swap_out_loop.resolve_loop_command(configparser.ConfigParser())
+        assert cmd == ["litloop"]
+
+
+def test_resolve_loop_command_explicit_loop_and_custom_args_no_duplicates():
+    """Honors config when loop_command='loop' and avoids duplicate flags on custom loop_command strings."""
+    expected_default_tls = os.path.expanduser("~/.lit/tls.cert")
+
+    # 1. Explicit loop_command = loop with configured rpcserver & tlscertpath
+    cfg_loop = configparser.ConfigParser()
+    cfg_loop.add_section("loop")
+    cfg_loop.set("loop", "loop_command", "loop")
+    cfg_loop.set("loop", "rpcserver", "127.0.0.1:8443")
+    cfg_loop.set("loop", "tlscertpath", "~/.lit/tls.cert")
+    assert swap_out_loop.resolve_loop_command(cfg_loop) == [
+        "loop",
+        "--rpcserver=127.0.0.1:8443",
+        f"--tlscertpath={expected_default_tls}",
+    ]
+
+    # 2. Explicit loop_command = loop without rpcserver/tlscertpath when ~/.lit/tls.cert exists
+    cfg_loop_default = configparser.ConfigParser()
+    cfg_loop_default.add_section("loop")
+    cfg_loop_default.set("loop", "loop_command", "loop")
+    with patch("os.path.exists", return_value=True):
+        assert swap_out_loop.resolve_loop_command(cfg_loop_default) == [
+            "loop",
+            "--rpcserver=127.0.0.1:8443",
+            f"--tlscertpath={expected_default_tls}",
+        ]
+
+    # 3. Explicit loop_command = loop without rpcserver/tlscertpath and no ~/.lit/tls.cert -> plain ["loop"]
+    with patch("os.path.exists", return_value=False):
+        assert swap_out_loop.resolve_loop_command(cfg_loop_default) == ["loop"]
+
+    # 4. Full path to loop binary behaves like bare "loop"
+    cfg_loop_path = configparser.ConfigParser()
+    cfg_loop_path.add_section("loop")
+    cfg_loop_path.set("loop", "loop_command", "/usr/local/bin/loop")
+    with patch("os.path.exists", return_value=True):
+        assert swap_out_loop.resolve_loop_command(cfg_loop_path) == [
+            "/usr/local/bin/loop",
+            "--rpcserver=127.0.0.1:8443",
+            f"--tlscertpath={expected_default_tls}",
+        ]
+
+    # 5. Custom command with --rpcserver=... + config overrides -> no duplicate --rpcserver, appends --tlscertpath
+    cfg_custom = configparser.ConfigParser()
+    cfg_custom.add_section("loop")
+    cfg_custom.set("loop", "loop_command", "loop --rpcserver=custom:8443")
+    cfg_custom.set("loop", "rpcserver", "127.0.0.1:8443")
+    cfg_custom.set("loop", "tlscertpath", "/etc/lit/tls.cert")
+    assert swap_out_loop.resolve_loop_command(cfg_custom) == [
+        "loop",
+        "--rpcserver=custom:8443",
+        "--tlscertpath=/etc/lit/tls.cert",
+    ]
+
+    # 6. Custom command with space-separated --rpcserver and --tlscertpath -> neither duplicated
+    cfg_custom_both = configparser.ConfigParser()
+    cfg_custom_both.add_section("loop")
+    cfg_custom_both.set("loop", "loop_command", "loop --rpcserver custom:8443 --tlscertpath /my/tls.cert")
+    cfg_custom_both.set("loop", "rpcserver", "127.0.0.1:8443")
+    cfg_custom_both.set("loop", "tlscertpath", "/etc/lit/tls.cert")
+    assert swap_out_loop.resolve_loop_command(cfg_custom_both) == [
+        "loop",
+        "--rpcserver",
+        "custom:8443",
+        "--tlscertpath",
+        "/my/tls.cert",
+    ]
+
+    # 7. Backward compatibility: custom command with args and NO config overrides doesn't auto-inject ~/.lit/tls.cert
+    cfg_custom_plain = configparser.ConfigParser()
+    cfg_custom_plain.add_section("loop")
+    cfg_custom_plain.set("loop", "loop_command", "loop --rpcserver=custom:8443")
+    with patch("os.path.exists", return_value=True):
+        assert swap_out_loop.resolve_loop_command(cfg_custom_plain) == [
+            "loop",
+            "--rpcserver=custom:8443",
+        ]
+
+
+def test_check_loop_daemon_ready_success_failure_and_timeout():
+    """check_loop_daemon_ready runs `<loop_cmd> getinfo` and handles success, RPC failure, timeout, and empty cmd."""
+    loop_cmd = ["loop", "--rpcserver=127.0.0.1:8443", "--tlscertpath=/home/user/.lit/tls.cert"]
+
+    # 1. Ready
+    with patch.object(swap_out_loop, "run_command", return_value=(True, '{"network": "mainnet"}', None)) as mock_run:
+        ok, detail = swap_out_loop.check_loop_daemon_ready(loop_cmd, timeout=10)
+        assert ok is True
+        assert "mainnet" in detail
+        mock_run.assert_called_once_with(loop_cmd + ["getinfo"], timeout=10, expect_json=False)
+
+    # 2. Connection refused / IPv6 loopback failure
+    err_ipv6 = 'rpc error: code = Unavailable desc = dial tcp [::1]:8443: connect: cannot assign requested address'
+    with patch.object(swap_out_loop, "run_command", return_value=(False, "", err_ipv6)):
+        ok, detail = swap_out_loop.check_loop_daemon_ready(loop_cmd)
+        assert ok is False
+        assert "cannot assign requested address" in detail
+
+    # 3. Timeout
+    with patch.object(swap_out_loop, "run_command", return_value=(False, None, "Command timed out after 10s: loop getinfo")):
+        ok, detail = swap_out_loop.check_loop_daemon_ready(loop_cmd, timeout=10)
+        assert ok is False
+        assert "timed out" in detail.lower()
+
+    # 4. Empty loop_cmd fails closed
+    ok, detail = swap_out_loop.check_loop_daemon_ready([])
+    assert ok is False
+    assert detail
+
+
+def test_main_fails_fast_when_loop_daemon_unreachable_live(capsys):
+    """On a live run, unreachable Loop daemon aborts with exit 1 BEFORE fetching channels or probing."""
+    mock_args = MagicMock()
+    mock_args.history = False
+    mock_args.capacity = None
+    mock_args.fee_limit = None
+    mock_args.min_ratio = None
+    mock_args.amt = 5_000_000
+    mock_args.conf_target = 6
+    mock_args.max_routing_fee = 4000
+    mock_args.fee_leeway_pct = None
+    mock_args.dest_addr = None
+    mock_args.dry_run = False
+    mock_args.auto_approve = True
+    mock_args.max_channels = 3
+    mock_args.channel = None
+    mock_args.workers = 1
+    mock_args.probe_timeout = 15
+    mock_args.skip_prepay_probe = False
+    mock_args.payment_timeout = None
+    mock_args.pubkey = False
+    mock_args.probe_steps = 2
+    mock_args.probe_refine_steps = 3
+    mock_args.mpp_headroom_pct = None
+
+    with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "resolve_loop_command", return_value=["loop", "--rpcserver=127.0.0.1:8443"]), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(False, "connect: connection refused")) as mock_check, \
+         patch.object(swap_out_loop, "fetch_channels_lndg") as mock_fetch, \
+         patch.object(swap_out_loop, "evaluate_single_candidate") as mock_eval:
+        with pytest.raises(SystemExit) as exc_info:
+            swap_out_loop.main()
+        assert exc_info.value.code == 1
+        mock_check.assert_called_once_with(["loop", "--rpcserver=127.0.0.1:8443"])
+        mock_fetch.assert_not_called()
+        mock_eval.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "getinfo" in out
+        assert "connection refused" in out
+        assert "sudo systemctl start litd" in out
+        assert "[loop] rpcserver" in out
+
+
+def test_main_warns_and_continues_when_loop_daemon_unreachable_dry_run(capsys):
+    """On --dry-run, unreachable Loop daemon prints a warning and allows simulation to proceed."""
+    mock_candidates = [
+        {
+            "chan_id": "111",
+            "alias": "Peer-A",
+            "remote_pubkey": "02aaa",
+            "proposed_amt": 5_000_000,
+            "drainable_surplus": 8_000_000,
+            "local_ratio": 90.0,
+            "server_fee": 5000,
+            "onchain_fee": 200,
+            "routing_fee": 12_500,
+            "routing_ppm": 2_500,
+            "prepay_amt": 30_000,
+            "opportunity_cost": 50,
+            "total_cost": 17_750,
+            "effective_ppm": 3_550,
+            "exceeds_fee_cap": False,
+        }
+    ]
+    mock_args = MagicMock()
+    mock_args.history = False
+    mock_args.capacity = None
+    mock_args.fee_limit = None
+    mock_args.min_ratio = None
+    mock_args.amt = 5_000_000
+    mock_args.conf_target = 6
+    mock_args.max_routing_fee = 4000
+    mock_args.fee_leeway_pct = None
+    mock_args.dest_addr = None
+    mock_args.dry_run = True
+    mock_args.auto_approve = True
+    mock_args.max_channels = 3
+    mock_args.channel = None
+    mock_args.workers = 1
+    mock_args.probe_timeout = 15
+    mock_args.skip_prepay_probe = False
+    mock_args.payment_timeout = None
+    mock_args.pubkey = False
+    mock_args.probe_steps = 2
+    mock_args.probe_refine_steps = 3
+    mock_args.mpp_headroom_pct = None
+
+    with patch.object(swap_out_loop, "parse_arguments", return_value=mock_args), \
+         patch.object(swap_out_loop, "load_config", return_value=(configparser.ConfigParser(), "/tmp")), \
+         patch.object(swap_out_loop, "setup_logger", return_value=MagicMock()), \
+         patch.object(swap_out_loop, "resolve_loop_command", return_value=["loop", "--rpcserver=127.0.0.1:8443"]), \
+         patch.object(swap_out_loop, "check_loop_daemon_ready", return_value=(False, "connect: connection refused")) as mock_check, \
+         patch.object(swap_out_loop, "fetch_channels_lndg", return_value=[{"is_active": True, "is_open": True, "capacity": 10_000_000, "local_balance": 9_000_000, "local_fee_rate": 10, "chan_id": "111", "alias": "Peer-A"}]) as mock_fetch, \
+         patch.object(swap_out_loop, "fetch_live_channels_lnd", return_value={}), \
+         patch.object(swap_out_loop, "filter_and_size_candidates", return_value=mock_candidates), \
+         patch.object(swap_out_loop, "fetch_loop_peer_channels", return_value={}), \
+         patch.object(swap_out_loop, "evaluate_single_candidate", side_effect=lambda c, **kwargs: c), \
+         patch.object(swap_out_loop, "execute_loop_out", return_value={"success": True, "swap_id": "dry", "dry_run": True}) as mock_exec:
+        swap_out_loop.main()
+        mock_check.assert_called_once()
+        mock_fetch.assert_called_once()
+        mock_exec.assert_called_once()
+
+        out = capsys.readouterr().out
+        assert "unreachable" in out.lower()
+        assert "heuristic" in out.lower()
+        assert "--dry-run" in out
