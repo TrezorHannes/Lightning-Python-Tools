@@ -1,6 +1,6 @@
 [project]
 name = "lightning-python-tools"
-version = "1.0.0"
+version = "1.1.0"
 description = "Collection of Python utilities for Bitcoin Lightning nodes (LND, LNDg, Amboss Magma, PeerSwap, LNbits)"
 readme = "README.md"
 license = { text = "MIT" }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DISCLAIMER_VERSION = "2026-11"
 DONATION_URL = "https://hodlmetight.org"
 
