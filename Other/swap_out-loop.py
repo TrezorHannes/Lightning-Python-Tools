@@ -25,6 +25,8 @@ import time
 import datetime
 import math
 import binascii
+import shlex
+import shutil
 import subprocess
 import argparse
 import configparser
@@ -37,6 +39,7 @@ from prettytable import PrettyTable
 
 # Global Loop Constants
 LOOP_PUBKEY_DEFAULT = "021c97a90a411ff2b10dc2a8e32de2f29d2fa49d41bfbb52bd416e460db0747d0d"
+DEFAULT_LIT_LOOP_RPCSERVER = "127.0.0.1:8443"
 MIN_LOOP_OUT_SATS = 250_000
 MAX_LOOP_OUT_SATS = 240_000_000
 DEFAULT_CONF_TARGET = 9
@@ -209,26 +212,99 @@ def get_lnd_connection_params(config: Any) -> List[str]:
     return params
 
 
-def resolve_loop_command(config: configparser.ConfigParser) -> List[str]:
-    """Resolves loop / litloop command line structure."""
-    loop_cmd = get_config_val(config, "loop", "loop_command", "litloop").strip()
+def _has_cli_flag(tokens: List[str], flag_name: str) -> bool:
+    """Checks whether a CLI flag (`--flag`, `--flag=...`, `-flag`, or `-flag=...`) is already present."""
+    names = [flag_name]
+    if flag_name.startswith("--") and len(flag_name) > 2:
+        names.append(flag_name[1:])
+    for tok in tokens:
+        for name in names:
+            if tok == name or tok.startswith(f"{name}="):
+                return True
+    return False
 
-    # If litloop is installed or aliased
+
+def _append_loop_connection_args(
+    base_cmd: List[str],
+    rpcserver: str,
+    tlscertpath: str,
+    allow_lit_default: bool,
+) -> List[str]:
+    """Appends non-duplicate `--rpcserver` / `--tlscertpath` flags to a `loop` CLI command."""
+    cmd = list(base_cmd)
+    has_rpc = _has_cli_flag(cmd, "--rpcserver")
+    has_tls = _has_cli_flag(cmd, "--tlscertpath")
+
+    resolved_tls = os.path.expanduser(tlscertpath) if tlscertpath else ""
+    if not resolved_tls and not has_tls and allow_lit_default:
+        default_lit_tls = os.path.expanduser("~/.lit/tls.cert")
+        if os.path.exists(default_lit_tls):
+            resolved_tls = default_lit_tls
+
+    resolved_rpc = rpcserver
+    if not resolved_rpc and not has_rpc and allow_lit_default and (resolved_tls or has_tls):
+        resolved_rpc = DEFAULT_LIT_LOOP_RPCSERVER
+
+    if resolved_rpc and not has_rpc:
+        cmd.append(f"--rpcserver={resolved_rpc}")
+    if resolved_tls and not has_tls:
+        cmd.append(f"--tlscertpath={resolved_tls}")
+    return cmd
+
+
+def resolve_loop_command(config: Any) -> List[str]:
+    """Resolves loop / litloop command line structure, honoring [loop] rpcserver & tlscertpath."""
+    loop_cmd = str(get_config_val(config, "loop", "loop_command", "litloop") or "").strip() or "litloop"
+    rpcserver = str(get_config_val(config, "loop", "rpcserver", "") or "").strip()
+    tlscertpath = str(get_config_val(config, "loop", "tlscertpath", "") or "").strip()
+
+    # If litloop is configured (default)
     if loop_cmd == "litloop":
-        # Check if litloop binary exists in path
-        if subprocess.run(["which", "litloop"], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0:
+        # Check if litloop binary exists in PATH
+        if shutil.which("litloop"):
             return ["litloop"]
-        # Check if loop is in PATH
-        if subprocess.run(["which", "loop"], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0:
-            # Fallback to loop binary with litd connection settings
-            tlscert = os.path.expanduser("~/.lit/tls.cert")
-            if os.path.exists(tlscert):
-                return ["loop", "--rpcserver=localhost:8443", f"--tlscertpath={tlscert}"]
-            return ["loop"]
+        # Fall back to loop binary in PATH with [loop] config or litd IPv4 defaults
+        if shutil.which("loop"):
+            return _append_loop_connection_args(
+                ["loop"],
+                rpcserver=rpcserver,
+                tlscertpath=tlscertpath,
+                allow_lit_default=True,
+            )
         return ["litloop"]
 
-    # If custom command specified
-    return loop_cmd.split()
+    try:
+        tokens = shlex.split(loop_cmd)
+    except ValueError:
+        tokens = loop_cmd.split()
+
+    if not tokens:
+        return ["litloop"]
+
+    is_bare_loop = len(tokens) == 1 and os.path.basename(tokens[0]) == "loop"
+    return _append_loop_connection_args(
+        tokens,
+        rpcserver=rpcserver,
+        tlscertpath=tlscertpath,
+        allow_lit_default=is_bare_loop,
+    )
+
+
+def check_loop_daemon_ready(loop_cmd: List[str], timeout: int = 10) -> Tuple[bool, str]:
+    """
+    Pre-flight reachability check for `litd`/`loopd` via `<loop_cmd> getinfo`.
+    Returns `(is_ready, detail_message)`.
+    """
+    if not loop_cmd:
+        return False, "No loop CLI command resolved."
+
+    cmd = list(loop_cmd) + ["getinfo"]
+    success, output, err = run_command(cmd, timeout=max(1, int(timeout)), expect_json=False)
+    if success:
+        return True, str(output or "").strip()
+
+    detail = (err or str(output or "") or "Loop daemon unreachable").strip()
+    return False, detail
 
 
 def fetch_channels_lndg(config: configparser.ConfigParser) -> List[Dict[str, Any]]:
@@ -2875,6 +2951,28 @@ def main():
     if args.dry_run:
         print_color("[!] RUNNING IN DRY-RUN SIMULATION MODE (No funds will move)", Colors.WARNING, bold=True)
 
+    loop_cmd = resolve_loop_command(config)
+    loop_ready, loop_err = check_loop_daemon_ready(loop_cmd)
+    if not loop_ready:
+        cmd_str = shlex.join(loop_cmd + ["getinfo"])
+        if not args.dry_run:
+            print_color(
+                f"Error: Loop daemon is unreachable via `{cmd_str}`: {loop_err}",
+                Colors.FAIL,
+                bold=True,
+            )
+            print_color(
+                "Hint: Ensure `litd`/`loopd` is running (`sudo systemctl start litd`) "
+                "and check `[loop] rpcserver` / `[loop] tlscertpath` in config.ini (default: 127.0.0.1:8443).",
+                Colors.WARNING,
+            )
+            sys.exit(1)
+        print_color(
+            f"Warning: Loop daemon is unreachable via `{cmd_str}` ({loop_err}). "
+            "Continuing in --dry-run mode (quotes will use heuristic fallbacks).",
+            Colors.WARNING,
+        )
+
     print(f"Fetching channels from LNDg API...")
     channels = fetch_channels_lndg(config)
     if not channels:
@@ -2917,7 +3015,6 @@ def main():
     print_color(f"Found {len(candidates)} channel candidates. Fetching quotes and probing paths to Loop server...", Colors.OKBLUE)
 
     # Route probing & quote evaluation on top candidates
-    loop_cmd = resolve_loop_command(config)
     loop_peers = (
         fetch_loop_peer_channels(config, loop_pubkey, timeout=min(probe_timeout, 15))
         if not args.skip_prepay_probe

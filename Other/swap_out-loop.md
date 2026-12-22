@@ -63,9 +63,10 @@ The tool is designed to run directly on the node host (e.g., Debian NUC) where `
 2. **Loop Daemon**: Running via Lightning Terminal (`litd`) or standalone `loopd`.
    - On Debian NUC, the user alias is:
      ```bash
-     alias litloop="loop --rpcserver=localhost:8443 --tlscertpath=~/.lit/tls.cert"
+     alias litloop="loop --rpcserver=127.0.0.1:8443 --tlscertpath=~/.lit/tls.cert"
      ```
-   - `swap_out-loop.py` automatically detects and uses `litloop` or falls back to `loop` with `~/.lit/tls.cert`.
+   - `swap_out-loop.py` automatically detects and uses `litloop` or falls back to `loop` with `127.0.0.1:8443` (IPv4 loopback) and `~/.lit/tls.cert`, honoring optional `[loop] rpcserver` and `[loop] tlscertpath` overrides in `config.ini`.
+   - Before fetching channels or probing routes, live runs execute a fast `<loop_cmd> getinfo` pre-flight check and abort immediately with an actionable error if `litd`/`loopd` is unreachable (`--dry-run` prints a warning and continues with heuristic quote fallbacks).
 3. **LNDg**: Channel balances and fee rates are queried via LNDg REST API.
 
 ### Configuration (`config.ini`)
@@ -117,6 +118,9 @@ fee_leeway_base_sats = 500
 mpp_headroom_pct = 20
 # Optional per-attempt off-chain payment timeout passed to litloop out (Go duration, e.g., 10m, 600s)
 # payment_timeout = 10m
+# Optional Loop daemon connection parameters (used with 'loop' or litloop->loop fallback; defaults to 127.0.0.1:8443 + ~/.lit/tls.cert)
+# rpcserver = 127.0.0.1:8443
+# tlscertpath = ~/.lit/tls.cert
 ```
 
 ---
